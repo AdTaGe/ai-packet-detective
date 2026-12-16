@@ -157,6 +157,38 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+class LocalOnlyMiddleware:
+    """
+    Yabancı sitelerin yerel API'ye erişmesini engeller (CSRF / DNS rebinding / WebSocket hijacking).
+    Sunucu 127.0.0.1'e bağlı olsa da tarayıcıda açık başka bir site, kullanıcının tarayıcısı
+    üzerinden buraya istek atabilir; Host yerel değilse veya Origin başka bir siteyse reddedilir.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] in ("http", "websocket"):
+            headers = dict(scope["headers"])
+            host = headers.get(b"host", b"").decode("latin-1")
+            origin = headers.get(b"origin", b"").decode("latin-1")
+            hostname = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+            # Origin yoksa (curl, test istemcisi) yalnızca Host kontrolü yeterli
+            if hostname not in ALLOWED_HOSTS or (origin and origin.split("://", 1)[-1] != host):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    response = JSONResponse({"ok": False, "error": "Yetkisiz kaynak"}, status_code=403)
+                    await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(LocalOnlyMiddleware)
+
 # Statik dosyaları (style.css, app.js) __file__ bazlı yoldan sun
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -261,7 +293,7 @@ async def get_stats() -> dict[str, Any]:
 async def ai_chat(payload: AIChatRequest) -> dict[str, Any]:
     """
     Kullanıcının sorusunu + hafızadaki son 500 paketin istatistiksel özetini
-    Gemini 3.5 Flash-Lite modeline gönderir. API anahtarı eksikse veya 429 alınırsa
+    Gemini modeline (gemini-2.5-pro, yoğunlukta 2.5-flash ve yedekler) gönderir. API anahtarı eksikse veya 429 alınırsa
     uygulama çökmeden anlaşılır Türkçe hata döner.
     """
     summary = sniffer.get_traffic_summary()

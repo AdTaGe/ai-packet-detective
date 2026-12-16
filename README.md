@@ -34,9 +34,9 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
   - *SOC Expert* mode: at most four terse bullets (communication summary, dominant activity, anomaly and risk verdict, optional action).
   - *Education* mode: detailed, teaching-oriented explanations of ports, flags and protocols.
   - One-click "explain this packet / alert", quick prompts and free-form chat grounded in a statistical summary of the last 500 packets.
-- **Resilient AI calls:** `gemini-2.5-pro` first, automatic fallback to `gemini-2.5-flash` on 503/429, exponential backoff (3 attempts per model), 30 s request timeout, and a clean "service busy" message instead of raw API errors. The send button is locked while a request is in flight.
+- **Resilient AI calls:** `gemini-2.5-pro` first, automatic fallback to `gemini-2.5-flash` on 503/429 (then `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite` as a last-resort safety net for keys without 2.5 access), exponential backoff (3 attempts per model), 30 s request timeout, and a clean "service busy" message instead of raw API errors. The send button is locked while a request is in flight.
 - **NOC cockpit UI:** a single 100vh screen with KPI cards, tabbed views (live feed, IDS alerts with unread badge, protocol charts and top talkers), protocol filters, search, auto-scroll and a packet detail modal. Built with vanilla JS, Tailwind (CDN) and Chart.js, with no build step.
-- **Safe by default:** HTML-escaped rendering of packet data and AI Markdown (XSS-safe), bounded ring buffers (500 packets, 200 alerts) and the server binds to `127.0.0.1`.
+- **Safe by default:** the API and WebSocket reject foreign `Host`/`Origin` headers, so other websites open in your browser cannot read your packets (CSRF / DNS rebinding protection); HTML-escaped rendering of packet data and AI Markdown (XSS-safe), bounded ring buffers (500 packets, 200 alerts) and the server binds to `127.0.0.1`.
 
 ## Architecture
 
@@ -93,6 +93,7 @@ flowchart LR
 git clone https://github.com/AdTaGe/ai-packet-detective.git
 cd ai-packet-detective
 python -m venv venv
+Set-ExecutionPolicy -Scope Process Bypass   # allow the venv activation script in this window only
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
@@ -117,6 +118,7 @@ Raw packet capture needs elevated privileges on most systems. Open **PowerShell 
 
 ```powershell
 cd path\to\ai-packet-detective
+Set-ExecutionPolicy -Scope Process Bypass   # allow the venv activation script in this window only
 .\venv\Scripts\Activate.ps1
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
