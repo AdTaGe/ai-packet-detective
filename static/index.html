@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>AI Paket Dedektifi — Ağ Güvenlik Kokpiti</title>
+
+  <!-- Tipografi: Inter (arayüz) + JetBrains Mono (veri) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+  />
+
+  <!-- Tailwind Play CDN (yalnızca yardımcı; düzen gömülü CSS ile tanımlıdır) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    if (window.tailwind) {
+      window.tailwind.config = {
+        corePlugins: { preflight: false },
+        theme: {
+          extend: {
+            colors: {
+              base: '#0B0E14',
+              panel: '#131822',
+              sunken: '#0F131B',
+              line: '#1E293B',
+              ink: { DEFAULT: '#E2E8F0', 2: '#94A3B8', 3: '#64748B' },
+              accent: '#F59E0B',
+              ok: '#10B981',
+              crit: '#EF4444',
+            },
+            fontFamily: {
+              sans: ['Inter', 'ui-sans-serif', 'system-ui', '"Segoe UI"', 'sans-serif'],
+              mono: ['"JetBrains Mono"', 'ui-monospace', 'Consolas', 'monospace'],
+            },
+          },
+        },
+      };
+    }
+  </script>
+
+  <!-- Chart.js (protokol dağılımı) -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+
+  <!-- KRİTİK GÖMÜLÜ CSS: CDN'ler yüklenmese bile tüm düzen bu bloktan gelir -->
+  <style>
+    :root {
+      --bg: #0B0E14;
+      --panel: #131822;
+      --sunken: #0F131B;
+      --hover: #182031;
+      --line: #1E293B;
+      --line-strong: #334155;
+      --ink: #E2E8F0;
+      --ink-2: #94A3B8;
+      --ink-3: #64748B;
+      --accent: #F59E0B;
+      --ok: #10B981;
+      --crit: #EF4444;
+      --high: #F97316;
+      --font-sans: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #0B0E14;
+      color: #E2E8F0;
+      font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body { display: flex; flex-direction: column; }
+
+    h1, h2, h3, h4, p, dl, dd, ul, ol, figure, pre { margin: 0; }
+    button, input, select, textarea {
+      font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      font-size: inherit;
+      color: inherit;
+      margin: 0;
+    }
+    code, pre, kbd, samp, .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; }
+    img { display: block; }
+
+    [hidden], .hidden { display: none !important; }
+
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+
+    :focus { outline: none; }
+    :focus-visible { outline: 2px solid #F59E0B; outline-offset: 2px; }
+
+    /* ---------------- ÜST BAR ---------------- */
+    .topbar {
+      position: relative;
+      z-index: 30;
+      flex: 0 0 56px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      background: #131822;
+      border-bottom: 1px solid #1E293B;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-logo {
+      width: 30px; height: 30px; flex: none;
+      border-radius: 4px; border: 1px solid #1E293B;
+      background: #0F131B; object-fit: cover;
+    }
+    .brand-title {
+      font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
+      color: #E2E8F0; white-space: nowrap;
+    }
+    .brand-title .accent { color: #F59E0B; }
+    .brand-sub {
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10.5px; color: #64748B; letter-spacing: 0.08em;
+      padding-left: 10px; border-left: 1px solid #1E293B; white-space: nowrap;
+    }
+    .topbar-spacer { flex: 1 1 auto; }
+    .controls { display: flex; align-items: center; gap: 8px; }
+    .divider { width: 1px; height: 24px; background: #1E293B; flex: none; }
+    .ctl-label { font-size: 11px; font-weight: 500; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.06em; }
+
+    .select {
+      height: 32px; min-width: 200px; max-width: 280px;
+      padding: 0 30px 0 10px;
+      background-color: #0F131B;
+      background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%2394A3B8' stroke-width='1.5'/></svg>");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      border: 1px solid #1E293B; border-radius: 4px;
+      color: #E2E8F0; font-size: 12.5px;
+      -webkit-appearance: none; appearance: none; cursor: pointer;
+      text-overflow: ellipsis;
+    }
+    .select:hover:not(:disabled) { border-color: #334155; }
+    .select:disabled { opacity: 0.55; cursor: not-allowed; }
+    .select option { background: #131822; color: #E2E8F0; }
+
+    /* Durum rozeti */
+    .status {
+      display: inline-flex; align-items: center; gap: 8px;
+      height: 32px; padding: 0 12px;
+      border: 1px solid #1E293B; border-radius: 4px; background: #0F131B;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; font-weight: 500; letter-spacing: 0.06em;
+      color: #E2E8F0; white-space: nowrap; flex: none;
+    }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #64748B; flex: none; }
+    .status-dot.is-live { background: #10B981; }
+    .status-dot.is-ready { background: #94A3B8; }
+    .status-dot.is-offline { background: #EF4444; }
+    .status-dot.is-pending { background: #F59E0B; }
+    .status[data-state="live"] { border-color: rgba(16, 185, 129, 0.5); color: #6EE7B7; }
+    .status[data-state="offline"] { border-color: rgba(239, 68, 68, 0.5); color: #FCA5A5; }
+    .status[data-state="pending"] { color: #FCD34D; }
+
+    /* Bildirim şeridi (üst barın altında, yer kaplamaz) */
+    .banner {
+      position: absolute; left: 0; right: 0; top: 100%;
+      z-index: 40;
+      display: flex; align-items: center; gap: 10px;
+      min-height: 32px; padding: 4px 10px 4px 16px;
+      background: #0F131B;
+      border-bottom: 1px solid #1E293B;
+      border-left: 3px solid #F59E0B;
+      font-size: 12.5px; color: #E2E8F0;
+    }
+    .banner-error { border-left-color: #EF4444; background: #1A1115; }
+    .banner-warning { border-left-color: #F59E0B; background: #1A1610; }
+    .banner-success { border-left-color: #10B981; background: #0F1A16; }
+    .banner-tag {
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10px; font-weight: 500; letter-spacing: 0.06em;
+      padding: 1px 6px; border-radius: 3px; border: 1px solid currentColor; flex: none;
+    }
+    .banner-error .banner-tag { color: #FCA5A5; }
+    .banner-warning .banner-tag { color: #FCD34D; }
+    .banner-success .banner-tag { color: #6EE7B7; }
+    .banner-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* ---------------- BUTONLAR ---------------- */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 32px; padding: 0 12px;
+      border: 1px solid #1E293B; border-radius: 4px;
+      background: #0F131B; color: #E2E8F0;
+      font-size: 12.5px; font-weight: 500; line-height: 1;
+      cursor: pointer; white-space: nowrap; flex: none;
+      transition: background-color .12s ease, border-color .12s ease, color .12s ease;
+    }
+    .btn:hover:not(:disabled) { background: #182031; border-color: #334155; }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-icon { width: 32px; padding: 0; }
+    .btn-xs { height: 24px; padding: 0 8px; font-size: 11px; }
+    .btn-ghost { background: transparent; border-color: transparent; color: #94A3B8; }
+    .btn-ghost:hover:not(:disabled) { background: #182031; border-color: #1E293B; color: #E2E8F0; }
+    .btn-start { background: #10B981; border-color: #10B981; color: #03231A; font-weight: 600; }
+    .btn-start:hover:not(:disabled) { background: #34D399; border-color: #34D399; }
+    .btn-stop { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.6); color: #FCA5A5; font-weight: 600; }
+    .btn-stop:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); border-color: #EF4444; }
+    .btn-primary { background: #F59E0B; border-color: #F59E0B; color: #1C1405; font-weight: 600; }
+    .btn-primary:hover:not(:disabled) { background: #FBBF24; border-color: #FBBF24; }
+
+    .tag {
+      display: inline-flex; align-items: center;
+      height: 20px; padding: 0 7px;
+      border: 1px solid #1E293B; border-radius: 3px; background: #0F131B;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10.5px; font-weight: 500; letter-spacing: 0.04em;
+      color: #94A3B8; white-space: nowrap; flex: none;
+    }
+    .tag-ok { color: #6EE7B7; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.08); }
+    .tag-warn { color: #FCD34D; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.08); }
+
+    /* ---------------- ÇALIŞMA ALANI ---------------- */
+    .workspace {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 65fr) minmax(0, 35fr);
+      grid-template-rows: minmax(0, 1fr);
+      gap: 12px;
+      padding: 12px;
+    }
+    .main-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
+    .panel { background: #131822; border: 1px solid #1E293B; border-radius: 6px; min-height: 0; min-width: 0; }
+
+    /* KPI kartları */
+    .kpis { flex: none; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .kpi { padding: 10px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .kpi-label { font-size: 11px; font-weight: 500; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-value {
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 20px; font-weight: 500; line-height: 28px; color: #E2E8F0;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-value.kpi-dns { font-size: 13.5px; }
+    .kpi-value.is-hot { color: #EF4444; }
+
+    /* Sekmeler */
+    .tabs { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+    .tablist {
+      flex: none; display: flex; align-items: stretch; gap: 2px;
+      height: 42px; padding: 0 8px;
+      border-bottom: 1px solid #1E293B;
+      overflow-x: auto; overflow-y: hidden;
+    }
+    .tab {
+      position: relative;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 0 12px;
+      background: transparent; border: 0; border-radius: 4px 4px 0 0;
+      color: #94A3B8; font-size: 13px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+    }
+    .tab:hover { color: #E2E8F0; background: rgba(24, 32, 49, 0.6); }
+    .tab[aria-selected="true"] { color: #E2E8F0; }
+    .tab[aria-selected="true"]::after {
+      content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px;
+      height: 2px; background: #F59E0B; border-radius: 2px 2px 0 0;
+    }
+    .tab:focus-visible { outline-offset: -2px; }
+    .tab-count {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 18px; height: 18px; padding: 0 5px;
+      border-radius: 9px; border: 1px solid rgba(239, 68, 68, 0.55);
+      background: rgba(239, 68, 68, 0.16); color: #FCA5A5;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10.5px; font-weight: 500; line-height: 1;
+    }
+    .tabpanel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+    /* Araç çubuğu */
+    .toolbar {
+      flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+      padding: 8px 10px; border-bottom: 1px solid #1E293B;
+    }
+    .pills { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; background: #0F131B; border: 1px solid #1E293B; border-radius: 5px; }
+    .proto-pill {
+      height: 24px; padding: 0 9px;
+      border: 0; border-radius: 3px; background: transparent;
+      color: #94A3B8; cursor: pointer;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; font-weight: 500;
+    }
+    .proto-pill:hover { color: #E2E8F0; background: #182031; }
+    .proto-pill.active { color: #FCD34D; background: rgba(245, 158, 11, 0.14); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.5); }
+    .toolbar-spacer { flex: 1 1 auto; }
+    .search { position: relative; flex: 1 1 180px; max-width: 300px; min-width: 150px; }
+    .search-icon { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: #64748B; pointer-events: none; }
+    .input {
+      width: 100%; height: 30px; padding: 0 10px 0 28px;
+      background: #0F131B; border: 1px solid #1E293B; border-radius: 4px;
+      color: #E2E8F0; font-size: 12.5px;
+    }
+    .input::placeholder { color: #64748B; }
+    .input:focus, .select:focus, .chat-input:focus { border-color: #F59E0B; }
+
+    .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: #94A3B8; font-size: 12px; white-space: nowrap; user-select: none; }
+    .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; }
+    .switch-track { position: relative; width: 30px; height: 16px; border-radius: 8px; background: #1E293B; flex: none; transition: background-color .15s ease; }
+    .switch-track::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 12px; height: 12px; border-radius: 50%; background: #94A3B8;
+      transition: transform .15s ease, background-color .15s ease;
+    }
+    .switch input:checked + .switch-track { background: rgba(245, 158, 11, 0.32); }
+    .switch input:checked + .switch-track::after { transform: translateX(14px); background: #F59E0B; }
+    .switch input:focus-visible + .switch-track { outline: 2px solid #F59E0B; outline-offset: 2px; }
+
+    /* Paket tablosu */
+    .table-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; }
+    .pkt-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 12px; }
+    .pkt-table col.c-no { width: 64px; }
+    .pkt-table col.c-time { width: 96px; }
+    .pkt-table col.c-ep { width: 21%; }
+    .pkt-table col.c-proto { width: 84px; }
+    .pkt-table col.c-act { width: 60px; }
+    .pkt-table thead th {
+      position: sticky; top: 0; z-index: 2;
+      padding: 8px 10px; background: #0F131B;
+      border-bottom: 1px solid #1E293B;
+      color: #64748B; text-align: left; white-space: nowrap;
+      font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em;
+    }
+    .pkt-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.6);
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      color: #E2E8F0; vertical-align: middle;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .packet-row { cursor: pointer; }
+    .packet-row:hover td { background: #182031; }
+    .packet-row:focus-visible { outline: 2px solid #F59E0B; outline-offset: -2px; }
+    .packet-row:focus-visible td { background: #182031; }
+    .col-no { color: #64748B !important; }
+    .col-time { color: #94A3B8 !important; }
+    .col-info { color: #94A3B8 !important; }
+    .ep-sep { color: #64748B; }
+    .ep-port { color: #94A3B8; }
+    .flag-chip {
+      display: inline-block; margin-right: 6px; padding: 0 5px;
+      border: 1px solid #1E293B; border-radius: 3px; background: #0F131B;
+      color: #E2E8F0; font-size: 10.5px; line-height: 1.6;
+    }
+    .t-right { text-align: right !important; }
+    .pkt-table td.table-empty {
+      padding: 48px 16px; text-align: center; white-space: normal;
+      color: #64748B; font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif; font-size: 12.5px;
+    }
+    .table-empty strong { color: #E2E8F0; font-weight: 600; }
+    .row-ai-btn:hover:not(:disabled) { border-color: rgba(245, 158, 11, 0.6) !important; color: #FCD34D !important; }
+
+    /* Protokol rozetleri */
+    .proto-badge {
+      display: inline-block; min-width: 46px; padding: 1px 6px;
+      border: 1px solid #334155; border-radius: 3px;
+      text-align: center; line-height: 1.5;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10.5px; font-weight: 500;
+    }
+    .proto-TCP { color: #93C5FD; background: rgba(96, 165, 250, 0.10); border-color: rgba(96, 165, 250, 0.38); }
+    .proto-UDP { color: #C4B5FD; background: rgba(167, 139, 250, 0.10); border-color: rgba(167, 139, 250, 0.38); }
+    .proto-DNS { color: #FCD34D; background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.38); }
+    .proto-HTTP { color: #FCA5A5; background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.38); }
+    .proto-HTTPS { color: #6EE7B7; background: rgba(16, 185, 129, 0.10); border-color: rgba(16, 185, 129, 0.38); }
+    .proto-ICMP { color: #67E8F9; background: rgba(34, 211, 238, 0.10); border-color: rgba(34, 211, 238, 0.38); }
+    .proto-ARP { color: #F9A8D4; background: rgba(244, 114, 182, 0.10); border-color: rgba(244, 114, 182, 0.38); }
+    .proto-OTHER { color: #94A3B8; background: rgba(100, 116, 139, 0.10); border-color: rgba(100, 116, 139, 0.38); }
+
+    /* IDS uyarıları */
+    .subbar {
+      flex: none; display: flex; align-items: center; gap: 10px;
+      padding: 8px 12px; border-bottom: 1px solid #1E293B;
+      color: #94A3B8; font-size: 12px;
+    }
+    .subbar-meta { color: #64748B; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .alerts-list { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .alert-card {
+      flex: none; display: flex; align-items: flex-start; gap: 12px;
+      padding: 10px 12px;
+      background: #0F131B; border: 1px solid #1E293B; border-left: 3px solid #F59E0B; border-radius: 4px;
+    }
+    .alert-critical { border-left-color: #EF4444; }
+    .alert-high { border-left-color: #F97316; }
+    .alert-medium { border-left-color: #F59E0B; }
+    .alert-main { flex: 1 1 auto; min-width: 0; }
+    .alert-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .sev-tag {
+      flex: none; padding: 1px 6px; border: 1px solid; border-radius: 3px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 10px; font-weight: 500; letter-spacing: 0.04em;
+    }
+    .sev-critical { color: #FCA5A5; border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.1); }
+    .sev-high { color: #FDBA74; border-color: rgba(249, 115, 22, 0.5); background: rgba(249, 115, 22, 0.1); }
+    .sev-medium { color: #FCD34D; border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.1); }
+    .alert-title { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; color: #E2E8F0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .alert-time { flex: none; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: #64748B; }
+    .alert-desc { margin-top: 4px; color: #94A3B8; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+    .alert-meta { margin-top: 4px; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: #64748B; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .alert-ai-btn { margin-top: 1px; }
+    .alert-ai-btn:hover:not(:disabled) { border-color: rgba(245, 158, 11, 0.6) !important; color: #FCD34D !important; }
+    .empty-state { margin: auto; padding: 40px 16px; text-align: center; color: #64748B; font-size: 12.5px; }
+
+    /* Grafikler */
+    .charts-grid {
+      flex: 1 1 auto; min-height: 0; overflow: auto;
+      display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+      gap: 12px; padding: 12px;
+    }
+    .card { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #0F131B; border: 1px solid #1E293B; border-radius: 6px; }
+    .card-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; border-bottom: 1px solid #1E293B; }
+    .card-title { font-size: 11px; font-weight: 600; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.07em; }
+    .card-meta { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: #64748B; }
+    .chart-box { position: relative; flex: 1 1 auto; min-height: 220px; }
+    .chart-inner { position: absolute; inset: 16px; }
+    .side-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
+    .side-col .card { flex: 1 1 0; }
+    .stat-list { list-style: none; margin: 0; padding: 6px 0; flex: 1 1 auto; min-height: 0; overflow: auto; }
+    .stat-row {
+      display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 52px; align-items: center; gap: 10px;
+      padding: 5px 12px; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 12px;
+    }
+    .talker-row {
+      display: grid; grid-template-columns: 20px minmax(0, 1fr) 72px 48px; align-items: center; gap: 10px;
+      padding: 5px 12px; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 12px;
+    }
+    .swatch { width: 8px; height: 8px; border-radius: 2px; }
+    .stat-name { color: #E2E8F0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .stat-num { color: #E2E8F0; text-align: right; font-variant-numeric: tabular-nums; }
+    .stat-pct, .talker-rank { color: #64748B; text-align: right; font-variant-numeric: tabular-nums; }
+    .talker-rank { text-align: left; }
+    .bar { height: 4px; background: #1E293B; border-radius: 2px; overflow: hidden; }
+    .bar > span { display: block; height: 100%; background: #F59E0B; border-radius: 2px; }
+    .list-empty { padding: 18px 12px; color: #64748B; font-size: 12px; font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+
+    /* ---------------- AI PANELİ ---------------- */
+    .ai-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+    .ai-head { flex: none; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 10px; border-bottom: 1px solid #1E293B; }
+    .ai-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .ai-title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .ai-title { font-size: 14px; font-weight: 600; color: #E2E8F0; white-space: nowrap; }
+    .seg { display: inline-flex; gap: 2px; padding: 2px; background: #0F131B; border: 1px solid #1E293B; border-radius: 5px; }
+    .ai-mode-btn {
+      height: 26px; padding: 0 12px;
+      border: 0; border-radius: 3px; background: transparent;
+      color: #94A3B8; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    .ai-mode-btn:hover { color: #E2E8F0; background: #182031; }
+    .ai-mode-btn.is-active, .ai-mode-btn[aria-pressed="true"] { background: #F59E0B; color: #1C1405; font-weight: 600; }
+    .model-tag { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; color: #64748B; white-space: nowrap; }
+    .quick-actions { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid #1E293B; }
+    .quick-prompt-btn {
+      height: 28px; padding: 0 10px;
+      border: 1px solid #1E293B; border-radius: 4px; background: #0F131B;
+      color: #E2E8F0; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    .quick-prompt-btn:hover:not(:disabled) { border-color: rgba(245, 158, 11, 0.6); color: #FCD34D; }
+    .quick-prompt-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .chat-log { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .msg-system { flex: none; display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: #64748B; }
+    .msg-time { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; color: #64748B; flex: none; }
+    .msg-query { flex: none; display: flex; flex-direction: column; gap: 3px; padding: 0 2px; }
+    .msg-query-head { display: flex; align-items: center; gap: 8px; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10px; letter-spacing: 0.08em; color: #64748B; }
+    .msg-query-text { color: #94A3B8; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .msg-card { flex: none; padding: 10px 12px 12px; background: #0F131B; border: 1px solid #1E293B; border-radius: 6px; }
+    .msg-card.is-error { border-left: 3px solid #EF4444; }
+    .msg-meta {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid #1E293B;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 10.5px; color: #64748B;
+    }
+    .msg-who { color: #94A3B8; font-weight: 500; letter-spacing: 0.06em; }
+    .msg-card.is-error .msg-who { color: #FCA5A5; }
+    .mode-chip { padding: 0 5px; border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 3px; color: #FCD34D; }
+    .msg-error-text { color: #FCA5A5; font-size: 12.5px; overflow-wrap: anywhere; }
+    .msg-loading { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 4px 2px; color: #94A3B8; font-size: 12px; }
+    .loading-bar { position: relative; height: 2px; background: #1E293B; border-radius: 1px; overflow: hidden; }
+    .loading-bar > span { position: absolute; top: 0; bottom: 0; left: 0; width: 30%; background: #F59E0B; }
+
+    .md-content { font-size: 13px; line-height: 1.6; color: #E2E8F0; overflow-wrap: anywhere; }
+    .md-content > * + * { margin-top: 8px; }
+    .md-content h1, .md-content h2, .md-content h3, .md-content h4 { font-weight: 600; color: #E2E8F0; line-height: 1.35; }
+    .md-content h1 { font-size: 15px; }
+    .md-content h2 { font-size: 14px; }
+    .md-content h3 { font-size: 13px; color: #FCD34D; }
+    .md-content h4 { font-size: 11px; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.06em; }
+    .md-content * + h1, .md-content * + h2, .md-content * + h3, .md-content * + h4 { margin-top: 14px; }
+    /* AI yanıtlarındaki #/##/### başlıkları: amber alt başlık */
+    .md-content h4.md-heading { color: #F59E0B; text-transform: none; letter-spacing: 0.01em; font-weight: 600; line-height: 1.35; margin-bottom: 4px; }
+    .md-content h4.md-h1 { font-size: 14px; padding-bottom: 4px; border-bottom: 1px solid #1E293B; }
+    .md-content h4.md-h2 { font-size: 13px; }
+    .md-content h4.md-h3 { font-size: 12px; color: #FBBF24; }
+    .md-content ul, .md-content ol { padding-left: 20px; }
+    .md-content li + li { margin-top: 3px; }
+    .md-content li::marker { color: #64748B; }
+    .md-content strong { color: #F8FAFC; font-weight: 600; }
+    .md-content em { color: #CBD5E1; }
+    .md-content code {
+      padding: 1px 5px; background: #131822; border: 1px solid #1E293B; border-radius: 3px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11.5px; color: #FCD34D;
+    }
+    .md-content pre {
+      padding: 10px 12px; background: #0B0E14; border: 1px solid #1E293B; border-radius: 4px; overflow: auto;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.55;
+    }
+    .md-content pre code { padding: 0; border: 0; background: none; color: #E2E8F0; }
+
+    .chat-form { flex: none; display: flex; align-items: flex-end; gap: 8px; padding: 10px 14px 6px; border-top: 1px solid #1E293B; }
+    .chat-input {
+      flex: 1 1 auto; min-height: 40px; max-height: 120px; resize: none;
+      padding: 9px 10px; background: #0F131B; border: 1px solid #1E293B; border-radius: 4px;
+      color: #E2E8F0; font-size: 13px; line-height: 1.45;
+    }
+    .chat-input::placeholder { color: #64748B; }
+    .chat-input:disabled { opacity: 0.6; }
+    .chat-send { height: 40px; }
+    .chat-hint { flex: none; padding: 0 14px 10px; font-size: 10.5px; color: #64748B; }
+    .chat-hint kbd { padding: 0 4px; border: 1px solid #1E293B; border-radius: 3px; font-size: 10px; color: #94A3B8; }
+
+    /* ---------------- MODAL ---------------- */
+    .modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(5, 7, 10, 0.75); }
+    .modal-dialog { width: 100%; max-width: 680px; max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: #131822; border: 1px solid #1E293B; border-radius: 6px; }
+    .modal-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #1E293B; }
+    .modal-head h3 { flex: 1 1 auto; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 13px; font-weight: 500; color: #E2E8F0; letter-spacing: 0.02em; }
+    .modal-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    .kv-summary { padding: 10px 12px; background: #0F131B; border: 1px solid #1E293B; border-radius: 4px; }
+    .kv-label, .kv dt, .payload-head { font-size: 10.5px; font-weight: 600; color: #64748B; text-transform: uppercase; letter-spacing: 0.07em; }
+    .kv-label { margin-bottom: 4px; }
+    .kv-value { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 12.5px; color: #E2E8F0; overflow-wrap: anywhere; }
+    .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: #1E293B; border: 1px solid #1E293B; border-radius: 4px; overflow: hidden; }
+    .kv { min-width: 0; padding: 8px 12px; background: #0F131B; }
+    .kv dt { margin-bottom: 2px; }
+    .kv dd { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 12.5px; color: #E2E8F0; word-break: break-all; }
+    .payload-head { display: flex; justify-content: space-between; margin-bottom: 6px; }
+    .payload-head span { font-weight: 500; text-transform: none; letter-spacing: 0; }
+    .payload-pre {
+      max-height: 220px; overflow: auto; padding: 10px 12px;
+      background: #0B0E14; border: 1px solid #1E293B; border-radius: 4px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.55;
+      color: #E2E8F0; white-space: pre-wrap; word-break: break-all;
+    }
+    .payload-none { padding: 10px 12px; border: 1px dashed #1E293B; border-radius: 4px; color: #64748B; font-size: 12px; }
+    .modal-foot { flex: none; display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid #1E293B; }
+
+    /* ---------------- DUYARLI DÜZEN ---------------- */
+    @media (max-width: 1279.98px) {
+      .workspace { grid-template-columns: minmax(0, 60fr) minmax(0, 40fr); }
+      .brand-sub { display: none; }
+      .kpi-value { font-size: 18px; }
+      .select { min-width: 170px; max-width: 220px; }
+    }
+    @media (max-width: 1023.98px) {
+      html, body { height: auto; min-height: 100%; overflow: auto; }
+      body { display: block; }
+      .topbar { height: auto; min-height: 56px; flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+      .topbar-spacer { display: none; }
+      .controls { flex-wrap: wrap; }
+      .workspace { display: flex; flex-direction: column; }
+      .tabs { flex: none; height: 72vh; min-height: 520px; }
+      .ai-panel { height: 78vh; min-height: 520px; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .charts-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+      .chart-box { min-height: 260px; }
+      .side-col .card { flex: none; max-height: 320px; }
+    }
+    @media (max-width: 640px) {
+      .kv-grid { grid-template-columns: minmax(0, 1fr); }
+      .select { flex: 1 1 auto; min-width: 0; max-width: none; }
+      .divider { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+    }
+  </style>
+
+  <!-- İsteğe bağlı ekstralar (scrollbar, animasyonlar) -->
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body class="antialiased">
+
+  <!-- ================================================================= -->
+  <!-- ÜST BAR                                                           -->
+  <!-- ================================================================= -->
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-logo" src="/static/logo.png" alt="AI Paket Dedektifi logosu" width="30" height="30" />
+      <h1 class="brand-title"><span class="accent">AI</span> Paket Dedektifi</h1>
+      <span class="brand-sub">NOC / IDS KOKPİTİ</span>
+    </div>
+
+    <div class="topbar-spacer"></div>
+
+    <div class="controls">
+      <label for="interfaceSelect" class="ctl-label">Arayüz</label>
+      <select id="interfaceSelect" class="select">
+        <option value="">Ağ arayüzleri yükleniyor...</option>
+      </select>
+      <button id="refreshIfacesBtn" type="button" class="btn btn-icon" title="Ağ arayüzlerini yenile" aria-label="Ağ arayüzlerini yenile">
+        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M20 20v-5h-5M5.1 15a7.5 7.5 0 0013.4 1.5M18.9 9A7.5 7.5 0 005.5 7.5" />
+        </svg>
+      </button>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <button id="startBtn" type="button" class="btn btn-start">
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><path d="M1.5 0.8v8.4l7.2-4.2z" /></svg>
+        Başlat
+      </button>
+      <button id="stopBtn" type="button" class="btn btn-stop" disabled>
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="1" y="1" width="8" height="8" rx="1" /></svg>
+        Durdur
+      </button>
+      <button id="clearBtn" type="button" class="btn">Temizle</button>
+
+      <span class="divider" aria-hidden="true"></span>
+
+      <span id="connectionBadge" class="status" data-state="pending" role="status" aria-live="polite">
+        <span id="connectionDot" class="status-dot is-pending" aria-hidden="true"></span>
+        <span id="connectionText">BAĞLANIYOR</span>
+      </span>
+    </div>
+
+    <!-- Bildirim şeridi: üst barın altında overlay, 5 sn sonra kendiliğinden kapanır -->
+    <div id="systemBanner" class="banner hidden" role="alert">
+      <span id="systemBannerIcon" class="banner-tag">!</span>
+      <span id="systemBannerText" class="banner-text"></span>
+      <button id="systemBannerClose" type="button" class="btn btn-icon btn-ghost btn-xs" aria-label="Bildirimi kapat">&times;</button>
+    </div>
+  </header>
+
+  <!-- ================================================================= -->
+  <!-- ÇALIŞMA ALANI                                                      -->
+  <!-- ================================================================= -->
+  <main class="workspace">
+
+    <section class="main-col" aria-label="Trafik izleme">
+
+      <!-- KPI kartları -->
+      <div class="kpis">
+        <div class="panel kpi">
+          <div class="kpi-label">Toplam Paket</div>
+          <div id="statTotalPackets" class="kpi-value">0</div>
+        </div>
+        <div class="panel kpi">
+          <div class="kpi-label">Aktif Protokol</div>
+          <div id="statActiveProtocols" class="kpi-value">0</div>
+        </div>
+        <div class="panel kpi">
+          <div class="kpi-label">IDS Uyarısı</div>
+          <div id="statTotalAlerts" class="kpi-value">0</div>
+        </div>
+        <div class="panel kpi">
+          <div class="kpi-label">Son DNS</div>
+          <div id="statLastDns" class="kpi-value kpi-dns" title="-">-</div>
+        </div>
+      </div>
+
+      <!-- Sekmeli yapı -->
+      <section class="panel tabs" aria-label="İzleme sekmeleri">
+        <div id="mainTablist" class="tablist" role="tablist" aria-label="İzleme görünümleri">
+          <button id="tabBtnTraffic" type="button" class="tab" role="tab" data-tab="traffic"
+            aria-selected="true" aria-controls="panelTraffic" tabindex="0">Canlı Paket Akışı</button>
+          <button id="tabBtnAlerts" type="button" class="tab" role="tab" data-tab="alerts"
+            aria-selected="false" aria-controls="panelAlerts" tabindex="-1">
+            IDS Güvenlik Uyarıları
+            <span id="alertsUnreadBadge" class="tab-count" hidden aria-label="okunmamış uyarı">0</span>
+          </button>
+          <button id="tabBtnCharts" type="button" class="tab" role="tab" data-tab="charts"
+            aria-selected="false" aria-controls="panelCharts" tabindex="-1">Protokol Dağılımı &amp; Grafikler</button>
+        </div>
+
+        <!-- Sekme: Canlı Paket Akışı -->
+        <div id="panelTraffic" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnTraffic" tabindex="-1">
+          <div class="toolbar">
+            <div id="protocolPills" class="pills" role="group" aria-label="Protokol filtresi">
+              <button type="button" data-proto="ALL" class="proto-pill active" aria-pressed="true">TÜMÜ</button>
+              <button type="button" data-proto="TCP" class="proto-pill" aria-pressed="false">TCP</button>
+              <button type="button" data-proto="UDP" class="proto-pill" aria-pressed="false">UDP</button>
+              <button type="button" data-proto="DNS" class="proto-pill" aria-pressed="false">DNS</button>
+              <button type="button" data-proto="HTTP" class="proto-pill" aria-pressed="false">HTTP</button>
+              <button type="button" data-proto="HTTPS" class="proto-pill" aria-pressed="false">HTTPS</button>
+              <button type="button" data-proto="ICMP" class="proto-pill" aria-pressed="false">ICMP</button>
+              <button type="button" data-proto="ARP" class="proto-pill" aria-pressed="false">ARP</button>
+            </div>
+
+            <div class="search">
+              <svg class="search-icon" width="12" height="12" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path stroke-linecap="round" d="M21 21l-5.2-5.2M17 10.5a6.5 6.5 0 11-13 0 6.5 6.5 0 0113 0z" />
+              </svg>
+              <label for="searchInput" class="sr-only">Paketlerde ara</label>
+              <input id="searchInput" type="text" class="input" placeholder="IP, port, alan adı, bilgi..." autocomplete="off" spellcheck="false" />
+            </div>
+
+            <div class="toolbar-spacer"></div>
+
+            <label class="switch">
+              <input id="autoScrollToggle" type="checkbox" role="switch" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span>Oto-kaydır</span>
+            </label>
+            <span id="visibleCountBadge" class="tag">0 görünür</span>
+          </div>
+
+          <div id="packetTableWrapper" class="table-wrap">
+            <table class="pkt-table">
+              <colgroup>
+                <col class="c-no" />
+                <col class="c-time" />
+                <col class="c-ep" />
+                <col class="c-ep" />
+                <col class="c-proto" />
+                <col />
+                <col class="c-act" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">No</th>
+                  <th scope="col">Zaman</th>
+                  <th scope="col">Kaynak IP:Port</th>
+                  <th scope="col">Hedef IP:Port</th>
+                  <th scope="col">Protokol</th>
+                  <th scope="col">Bayrak / Bilgi</th>
+                  <th scope="col" class="t-right">İşlem</th>
+                </tr>
+              </thead>
+              <tbody id="packetTableBody">
+                <tr id="tableEmptyRow">
+                  <td colspan="7" class="table-empty">
+                    Bir ağ arayüzü seçip <strong>Başlat</strong> ile canlı paket yakalamayı başlatın.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Sekme: IDS Güvenlik Uyarıları -->
+        <div id="panelAlerts" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnAlerts" tabindex="-1" hidden>
+          <div class="subbar">
+            <span>Kural seti:</span>
+            <span class="subbar-meta">Şifresiz HTTP · SYN Tarama · ARP Spoofing · Riskli Port</span>
+          </div>
+          <div id="alertsContainer" class="alerts-list" aria-live="polite">
+            <div id="alertsEmpty" class="empty-state">Henüz anomali veya güvenlik uyarısı tetiklenmedi.</div>
+          </div>
+        </div>
+
+        <!-- Sekme: Protokol Dağılımı & Grafikler -->
+        <div id="panelCharts" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnCharts" tabindex="-1" hidden>
+          <div class="charts-grid">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Protokol Dağılımı</h2>
+                <span id="chartSubtitle" class="card-meta">0 paket</span>
+              </div>
+              <div class="chart-box">
+                <div class="chart-inner">
+                  <canvas id="protocolChart" role="img" aria-label="Protokol dağılımı halka grafiği"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="side-col">
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">Protokol Sayıları</h2>
+                  <span class="card-meta">adet · %</span>
+                </div>
+                <ul id="protocolStatsList" class="stat-list">
+                  <li class="list-empty">Henüz veri yok.</li>
+                </ul>
+              </div>
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">En Çok Konuşan IP'ler</h2>
+                  <span id="talkersSubtitle" class="card-meta">son 0 paket</span>
+                </div>
+                <ol id="topTalkersList" class="stat-list">
+                  <li class="list-empty">Henüz veri yok.</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- ================================================================= -->
+    <!-- AI GÜVENLİK ANALİSTİ                                               -->
+    <!-- ================================================================= -->
+    <aside class="panel ai-panel" aria-labelledby="aiPanelTitle">
+      <div class="ai-head">
+        <div class="ai-row">
+          <div class="ai-title-wrap">
+            <h2 id="aiPanelTitle" class="ai-title">AI Güvenlik Analisti</h2>
+            <span id="aiStatusBadge" class="tag">KONTROL EDİLİYOR</span>
+          </div>
+          <div id="aiModeToggle" class="seg" role="group" aria-label="AI analiz modu">
+            <button type="button" data-ai-mode="soc" aria-pressed="true" class="ai-mode-btn is-active">SOC Uzman</button>
+            <button type="button" data-ai-mode="egitim" aria-pressed="false" class="ai-mode-btn">Eğitim</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="quick-actions" role="group" aria-label="Hızlı analiz komutları">
+        <button type="button" class="quick-prompt-btn"
+          data-prompt="Şu ana kadar yakalanan ağ trafiğimi özetle. En çok konuşulan IP'ler, protokol dağılımı ve öne çıkan aktiviteler neler?">Trafiğimi Özetle</button>
+        <button type="button" class="quick-prompt-btn"
+          data-prompt="Son yakalanan paketlerde ve IDS uyarılarında şüpheli veya riskli bir durum var mı? Varsa ne yapmalıyım?">Şüpheli Bir Şey Var mı?</button>
+        <button type="button" class="quick-prompt-btn"
+          data-prompt="Son DNS sorgularını incele ve hangi alan adlarına erişildiğini, dikkat çeken bir sorgu olup olmadığını yorumla.">Son DNS Sorgularını Yorumla</button>
+      </div>
+
+      <div id="chatMessages" class="chat-log" role="log" aria-live="polite">
+        <div class="msg-system">
+          <span class="msg-time" data-boot-time>--:--:--</span>
+          <span>Sistem hazır. Soru yazın veya bir paket/uyarı seçip analiz isteyin.</span>
+        </div>
+      </div>
+
+      <form id="chatForm" class="chat-form">
+        <label for="chatInput" class="sr-only">AI analiste soru</label>
+        <textarea id="chatInput" rows="2" class="chat-input" spellcheck="false"
+          placeholder="Ağ trafiği hakkında bir soru yazın..."></textarea>
+        <button id="chatSendBtn" type="submit" class="btn btn-primary chat-send">Gönder</button>
+      </form>
+      <div class="chat-hint"><kbd>Enter</kbd> gönder · <kbd>Shift</kbd>+<kbd>Enter</kbd> yeni satır · <span class="model-tag">gemini-2.5-pro → 2.5-flash</span></div>
+    </aside>
+  </main>
+
+  <!-- ================================================================= -->
+  <!-- PAKET DETAY MODALI                                                 -->
+  <!-- ================================================================= -->
+  <div id="packetModal" class="modal hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <header class="modal-head">
+        <h3 id="modalTitle">Paket Detayları</h3>
+        <span id="modalProtoBadge" class="proto-badge"></span>
+        <button id="closeModalBtn" type="button" class="btn btn-icon btn-ghost" aria-label="Kapat">&times;</button>
+      </header>
+
+      <div id="modalBody" class="modal-body">
+        <!-- JS ile XSS-güvenli biçimde doldurulur -->
+      </div>
+
+      <footer class="modal-foot">
+        <button id="modalCloseFooterBtn" type="button" class="btn">Kapat</button>
+        <button id="modalExplainBtn" type="button" class="btn btn-primary">Bu Paketi AI ile Yorumla</button>
+      </footer>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
