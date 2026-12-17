@@ -78,7 +78,11 @@
     historyDetail: null,
     historyLoading: false,
 
-    selectedPacket: null, // Modalda açık olan paket
+    selectedPacket: null, // İnceleyicide açık olan paket
+    inspectorMode: 'inspect', // 'inspect' | 'stream'
+    inspectorData: null,
+    timelineShowBytes: false,
+    timelineTimer: null,
     chatHistory: [],      // AI sohbet bağlamı için kısa geçmiş
   };
 
@@ -177,6 +181,9 @@
     protocolStatsList: document.getElementById('protocolStatsList'),
     talkersSubtitle: document.getElementById('talkersSubtitle'),
     topTalkersList: document.getElementById('topTalkersList'),
+    timelineSubtitle: document.getElementById('timelineSubtitle'),
+    timelineBytesToggle: document.getElementById('timelineBytesToggle'),
+    timelineEmpty: document.getElementById('timelineEmpty'),
 
     saveHistoryBtn: document.getElementById('saveHistoryBtn'),
     refreshHistoryBtn: document.getElementById('refreshHistoryBtn'),
@@ -193,12 +200,16 @@
     chatSendBtn: document.getElementById('chatSendBtn'),
 
     packetModal: document.getElementById('packetModal'),
+    inspectorPanel: document.getElementById('inspectorPanel'),
     modalTitle: document.getElementById('modalTitle'),
+    modalMetaLine: document.getElementById('modalMetaLine'),
     modalProtoBadge: document.getElementById('modalProtoBadge'),
     modalBody: document.getElementById('modalBody'),
     closeModalBtn: document.getElementById('closeModalBtn'),
     modalCloseFooterBtn: document.getElementById('modalCloseFooterBtn'),
     modalExplainBtn: document.getElementById('modalExplainBtn'),
+    modalFollowStreamBtn: document.getElementById('modalFollowStreamBtn'),
+    modalStreamBackBtn: document.getElementById('modalStreamBackBtn'),
 
     intelDrawer: document.getElementById('intelDrawer'),
     intelDrawerIp: document.getElementById('intelDrawerIp'),
@@ -419,10 +430,15 @@
       updateUnreadAlertsBadge();
     } else if (target.key === 'charts') {
       scheduleAnalyticsUpdate();
+      fetchTimeline();
       requestAnimationFrame(() => {
         if (protocolChart) {
           protocolChart.resize();
           protocolChart.update('none');
+        }
+        if (timelineChart) {
+          timelineChart.resize();
+          timelineChart.update('none');
         }
       });
     } else if (target.key === 'traffic' && state.autoScroll && el.packetTableWrapper) {
@@ -432,13 +448,180 @@
     } else if (target.key === 'history') {
       loadHistorySessions();
     }
+
+    syncTimelinePolling();
   }
 
   // =========================================================================
   // CHART.JS PROTOKOL DAĞILIMI + PROTOKOL SAYILARI + EN ÇOK KONUŞAN IP'LER
   // =========================================================================
   let protocolChart = null;
+  let timelineChart = null;
+  let timelineRequestSeq = 0;
   let analyticsUpdatePending = false;
+
+  function formatEpochHMS(epochSeconds) {
+    const d = new Date(Number(epochSeconds) * 1000);
+    if (Number.isNaN(d.getTime())) return '--:--:--';
+    return d.toLocaleTimeString('tr-TR', { hour12: false });
+  }
+
+  function initTimelineChart() {
+    const canvas = document.getElementById('timelineChart');
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    timelineChart = new Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [
+          {
+            label: 'Paket/sn',
+            data: [],
+            borderColor: '#F59E0B',
+            backgroundColor: 'rgba(245, 158, 11, 0.12)',
+            fill: true,
+            tension: 0.2,
+            pointRadius: 0,
+            pointHitRadius: 8,
+            borderWidth: 2,
+            yAxisID: 'y',
+          },
+          {
+            label: 'Bayt/sn',
+            data: [],
+            borderColor: 'rgba(34, 211, 238, 0.85)',
+            backgroundColor: 'transparent',
+            fill: false,
+            tension: 0.2,
+            pointRadius: 0,
+            pointHitRadius: 8,
+            borderWidth: 1.5,
+            yAxisID: 'yBytes',
+            hidden: !state.timelineShowBytes,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: '#0B0E14',
+            borderColor: '#1E293B',
+            borderWidth: 1,
+            cornerRadius: 4,
+            titleColor: '#94A3B8',
+            bodyColor: '#E2E8F0',
+            titleFont: { family: CHART_FONT_FAMILY, size: 11 },
+            bodyFont: { family: CHART_FONT_FAMILY, size: 11.5 },
+          },
+        },
+        scales: {
+          x: {
+            type: 'category',
+            grid: { color: 'rgba(30, 41, 59, 0.55)' },
+            ticks: {
+              color: '#7C8BA1',
+              maxTicksLimit: 8,
+              autoSkip: true,
+              font: { family: CHART_FONT_FAMILY, size: 11 },
+            },
+          },
+          y: {
+            position: 'left',
+            beginAtZero: true,
+            grid: { color: 'rgba(30, 41, 59, 0.55)' },
+            ticks: {
+              color: '#7C8BA1',
+              precision: 0,
+              font: { family: CHART_FONT_FAMILY, size: 11 },
+            },
+          },
+          yBytes: {
+            position: 'right',
+            beginAtZero: true,
+            display: state.timelineShowBytes,
+            grid: { drawOnChartArea: false },
+            ticks: {
+              color: '#67E8F9',
+              font: { family: CHART_FONT_FAMILY, size: 11 },
+            },
+          },
+        },
+      },
+    });
+  }
+
+  function renderTimelineData(data) {
+    const points = Array.isArray(data && data.points) ? data.points : [];
+    const bucketSeconds = Number((data && data.bucket_seconds) || 1);
+
+    if (el.timelineSubtitle) {
+      el.timelineSubtitle.textContent =
+        bucketSeconds > 1 ? `paket/sn · ${bucketSeconds} sn aralık` : 'paket/sn';
+    }
+    if (el.timelineEmpty) {
+      el.timelineEmpty.classList.toggle('hidden', points.length > 0);
+    }
+
+    if (!timelineChart) return;
+    timelineChart.data.labels = points.map((pt) => formatEpochHMS(pt.t));
+    timelineChart.data.datasets[0].data = points.map((pt) => Number(pt.packets || 0));
+    timelineChart.data.datasets[1].data = points.map((pt) => Number(pt.bytes || 0));
+    timelineChart.data.datasets[1].hidden = !state.timelineShowBytes;
+    if (timelineChart.options && timelineChart.options.scales && timelineChart.options.scales.yBytes) {
+      timelineChart.options.scales.yBytes.display = state.timelineShowBytes;
+    }
+    timelineChart.update('none');
+  }
+
+  async function fetchTimeline() {
+    const seq = ++timelineRequestSeq;
+    try {
+      const res = await fetch('/api/timeline');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (seq !== timelineRequestSeq) return;
+      renderTimelineData(data);
+    } catch (_) {
+      // Sessiz geç; sunucu geçici olarak yanıt vermeyebilir
+    }
+  }
+
+  function toggleTimelineBytes() {
+    state.timelineShowBytes = !state.timelineShowBytes;
+    if (el.timelineBytesToggle) {
+      el.timelineBytesToggle.setAttribute('aria-pressed', String(state.timelineShowBytes));
+      el.timelineBytesToggle.classList.toggle('is-active', state.timelineShowBytes);
+    }
+    if (timelineChart) {
+      timelineChart.data.datasets[1].hidden = !state.timelineShowBytes;
+      if (timelineChart.options && timelineChart.options.scales && timelineChart.options.scales.yBytes) {
+        timelineChart.options.scales.yBytes.display = state.timelineShowBytes;
+      }
+      timelineChart.update('none');
+    }
+  }
+
+  function syncTimelinePolling() {
+    const shouldPoll = state.activeTab === 'charts' && state.isSniffing;
+    if (shouldPoll && !state.timelineTimer) {
+      state.timelineTimer = setInterval(() => {
+        if (state.activeTab === 'charts' && state.isSniffing) {
+          fetchTimeline();
+        } else {
+          syncTimelinePolling();
+        }
+      }, 2000);
+    } else if (!shouldPoll && state.timelineTimer) {
+      clearInterval(state.timelineTimer);
+      state.timelineTimer = null;
+    }
+  }
 
   function initProtocolChart() {
     const canvas = document.getElementById('protocolChart');
@@ -674,7 +857,9 @@
     el.interfaceSelect.disabled = state.isSniffing || state.pcapUploading;
     if (el.uploadPcapBtn) {
       el.uploadPcapBtn.disabled = state.isSniffing || state.pcapUploading;
+      el.uploadPcapBtn.textContent = state.pcapUploading ? 'Yükleniyor...' : 'PCAP Yükle';
     }
+    syncTimelinePolling();
   }
 
   function updateAIStatusBadge(configured) {
@@ -933,6 +1118,10 @@
     renderPacketTable();
     renderAlertsList();
     updateStatsCards();
+    renderTimelineData({ bucket_seconds: 1, points: [] });
+    if (state.activeTab === 'charts') {
+      fetchTimeline();
+    }
   }
 
   // =========================================================================
@@ -1322,6 +1511,8 @@
         pkt.info,
         pkt.tcp_flags,
         pkt.dns_query,
+        pkt.sni,
+        pkt.remote_hostname,
       ].filter((v) => v !== null && v !== undefined && v !== '');
       if (pkt.src_ip && pkt.src_port !== null && pkt.src_port !== undefined) {
         parts.push(`${pkt.src_ip}:${pkt.src_port}`);
@@ -1391,13 +1582,24 @@
       ? `<span class="flag-chip">${escapeHtml(pkt.tcp_flags)}</span>`
       : '';
 
+    const rawInfo = pkt.info || '-';
+    const remoteHost = pkt.remote_hostname ? String(pkt.remote_hostname) : '';
+    const showRemoteHost =
+      Boolean(remoteHost) &&
+      !pkt.sni &&
+      !rawInfo.toLowerCase().includes(remoteHost.toLowerCase());
+    const infoTitle = showRemoteHost ? `${rawInfo} · ${remoteHost}` : rawInfo;
+    const remoteHostHtml = showRemoteHost
+      ? `<span class="info-host"> · ${escapeHtml(remoteHost)}</span>`
+      : '';
+
     tr.innerHTML = `
       <td class="col-no">${escapeHtml(pkt.id)}</td>
       <td class="col-time">${escapeHtml(pkt.timestamp)}</td>
       <td>${formatEndpoint(pkt.src_ip, pkt.src_port)}</td>
       <td>${formatEndpoint(pkt.dst_ip, pkt.dst_port)}</td>
       <td><span class="${badgeClass}">${safeProto}</span></td>
-      <td class="col-info" title="${escapeHtml(pkt.info || '')}">${flagChip}${escapeHtml(pkt.info || '-')}</td>
+      <td class="col-info" title="${escapeHtml(infoTitle)}">${flagChip}${escapeHtml(rawInfo)}${remoteHostHtml}</td>
       <td class="t-right">
         <button type="button" class="row-ai-btn btn btn-xs" aria-label="Paket ${escapeHtml(pkt.id)} için AI analizi">AI</button>
       </td>
@@ -1869,74 +2071,356 @@
   }
 
   // =========================================================================
-  // PAKET DETAY MODALI
+  // PAKET İNCELEYİCİ VE KONUŞMA TAKİBİ (FOLLOW STREAM) ÇEKMECESİ
   // =========================================================================
   let modalReturnFocus = null;
+  let inspectorRequestSeq = 0;
 
-  function openPacketModal(pkt) {
-    state.selectedPacket = pkt;
-    el.modalTitle.textContent = `PAKET #${pkt.id} · DETAY`;
+  function formatEndpointText(ip, port) {
+    const base = ip || '-';
+    if (port !== null && port !== undefined && port !== '') {
+      return base.includes(':') ? `[${base}]:${port}` : `${base}:${port}`;
+    }
+    return base;
+  }
 
+  function renderInspectorHeaderMeta(pkt) {
+    if (!el.modalMetaLine) return;
+    el.modalMetaLine.textContent = '';
+
+    const summarySpan = document.createElement('span');
+    const srcText = formatEndpointText(pkt.src_ip, pkt.src_port);
+    const dstText = formatEndpointText(pkt.dst_ip, pkt.dst_port);
+    const lenText = pkt.length !== null && pkt.length !== undefined ? `${pkt.length} B` : '- B';
+    summarySpan.textContent = `${pkt.timestamp || '-'} · ${srcText} → ${dstText} · ${lenText}`;
+    el.modalMetaLine.appendChild(summarySpan);
+
+    const hostLabel = pkt.sni || pkt.remote_hostname;
+    if (hostLabel) {
+      const chip = document.createElement('span');
+      chip.className = 'inspector-host-chip';
+      chip.textContent = pkt.sni ? `SNI: ${pkt.sni}` : String(hostLabel);
+      el.modalMetaLine.appendChild(chip);
+    }
+  }
+
+  function setFollowStreamButtonState(streamInfo, loading = false) {
+    if (!el.modalFollowStreamBtn) return;
+    if (loading) {
+      el.modalFollowStreamBtn.disabled = true;
+      el.modalFollowStreamBtn.title = 'Paket inceleniyor...';
+      return;
+    }
+    const available = Boolean(streamInfo && streamInfo.available);
+    el.modalFollowStreamBtn.disabled = !available;
+    el.modalFollowStreamBtn.title = available
+      ? `Bu ${streamInfo.protocol || 'TCP/UDP'} konuşmasını takip et`
+      : 'Yalnızca TCP veya UDP paketlerinde konuşma takip edilebilir';
+  }
+
+  function renderInspectorError(message) {
+    if (!el.modalBody) return;
+    el.modalBody.textContent = '';
+    const box = document.createElement('div');
+    box.className = 'intel-error';
+    box.textContent = message;
+    el.modalBody.appendChild(box);
+  }
+
+  function renderInspectorLoading(text) {
+    if (!el.modalBody) return;
+    el.modalBody.textContent = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-loading';
+    wrap.setAttribute('aria-busy', 'true');
+
+    const label = document.createElement('div');
+    label.textContent = text;
+    const bar = document.createElement('div');
+    bar.className = 'loading-bar';
+    bar.setAttribute('aria-hidden', 'true');
+    bar.appendChild(document.createElement('span'));
+
+    wrap.appendChild(label);
+    wrap.appendChild(bar);
+    el.modalBody.appendChild(wrap);
+  }
+
+  function renderInspectorView(data) {
+    if (!el.modalBody || !data) return;
+    state.inspectorMode = 'inspect';
+    if (el.inspectorPanel) el.inspectorPanel.classList.remove('is-stream-view');
+    if (el.modalStreamBackBtn) el.modalStreamBackBtn.classList.add('hidden');
+    if (el.modalFollowStreamBtn) el.modalFollowStreamBtn.classList.remove('hidden');
+
+    const pkt = data.packet || state.selectedPacket || {};
+    el.modalTitle.textContent = `PAKET #${pkt.id ?? '-'} · İNCELEYİCİ`;
     const proto = pkt.protocol || 'OTHER';
     el.modalProtoBadge.textContent = proto;
     el.modalProtoBadge.className = protoClass(proto);
+    renderInspectorHeaderMeta(pkt);
+    setFollowStreamButtonState(data.stream, false);
 
-    const fields = [
-      ['Zaman Damgası', pkt.timestamp],
-      ['Paket Boyutu', `${pkt.length ?? '-'} Byte`],
-      ['Kaynak IP', pkt.src_ip],
-      ['Kaynak Port', pkt.src_port ?? '-'],
-      ['Hedef IP', pkt.dst_ip],
-      ['Hedef Port', pkt.dst_port ?? '-'],
-      ['Kaynak MAC', pkt.src_mac || '-'],
-      ['Hedef MAC', pkt.dst_mac || '-'],
-      ['TCP Bayrakları', pkt.tcp_flags || '-'],
-      ['TTL / Hop Limit', pkt.ttl ?? '-'],
-    ];
+    el.modalBody.textContent = '';
 
-    const gridHtml = fields
-      .map(
-        ([label, val]) => `
-          <div class="kv">
-            <dt>${escapeHtml(label)}</dt>
-            <dd>${escapeHtml(val)}</dd>
-          </div>
-        `
-      )
-      .join('');
+    // 1) Özet bilgi kutusu
+    const summaryBox = document.createElement('div');
+    summaryBox.className = 'kv-summary';
+    const summaryLabel = document.createElement('div');
+    summaryLabel.className = 'kv-label';
+    summaryLabel.textContent = 'Özet Bilgi';
+    const summaryVal = document.createElement('div');
+    summaryVal.className = 'kv-value';
+    summaryVal.textContent = pkt.info || '-';
+    summaryBox.appendChild(summaryLabel);
+    summaryBox.appendChild(summaryVal);
+    el.modalBody.appendChild(summaryBox);
 
-    const payloadSection = pkt.payload_preview
-      ? `
-        <div>
-          <div class="payload-head">Düz Metin Yük Önizlemesi<span>ilk 200 karakter</span></div>
-          <pre class="payload-pre">${escapeHtml(pkt.payload_preview)}</pre>
-        </div>
-      `
-      : `
-        <div class="payload-none">
-          Okunabilir şifresiz yük (cleartext payload) yok — şifreli TLS/HTTPS veya yalnızca başlık paketi olabilir.
-        </div>
-      `;
+    // 2) Katmanlar (ilk iki katman açık)
+    const layers = Array.isArray(data.layers) ? data.layers : [];
+    const layersSection = document.createElement('section');
+    const layersHeading = document.createElement('div');
+    layersHeading.className = 'inspector-section-title';
+    const layersTitle = document.createElement('span');
+    layersTitle.textContent = 'Katmanlar';
+    const layersCount = document.createElement('span');
+    layersCount.className = 'inspector-section-meta';
+    layersCount.textContent = `${layers.length} katman`;
+    layersHeading.appendChild(layersTitle);
+    layersHeading.appendChild(layersCount);
+    layersSection.appendChild(layersHeading);
 
-    el.modalBody.innerHTML = `
-      <div class="kv-summary">
-        <div class="kv-label">Özet Bilgi</div>
-        <div class="kv-value">${escapeHtml(pkt.info || '-')}</div>
-      </div>
-      <dl class="kv-grid">${gridHtml}</dl>
-      ${payloadSection}
-    `;
+    const layersList = document.createElement('div');
+    layersList.className = 'layers-list';
+
+    if (layers.length === 0) {
+      const noneDiv = document.createElement('div');
+      noneDiv.className = 'payload-none';
+      noneDiv.textContent = 'Ayrıştırılabilir protokol katmanı bulunamadı.';
+      layersList.appendChild(noneDiv);
+    } else {
+      layers.forEach((layer, idx) => {
+        const details = document.createElement('details');
+        details.className = 'layer-block';
+        if (idx < 2) details.open = true;
+
+        const fields = Array.isArray(layer.fields) ? layer.fields : [];
+        const summary = document.createElement('summary');
+        summary.className = 'layer-summary';
+        const left = document.createElement('span');
+        left.className = 'layer-summary-left';
+        left.textContent = String(layer.name || 'Katman');
+        const right = document.createElement('span');
+        right.className = 'layer-summary-count';
+        right.textContent = `${fields.length} alan`;
+        summary.appendChild(left);
+        summary.appendChild(right);
+        details.appendChild(summary);
+
+        const dl = document.createElement('dl');
+        dl.className = 'layer-kv';
+        fields.forEach((pair) => {
+          const dt = document.createElement('dt');
+          dt.textContent = String(pair && pair[0] !== undefined ? pair[0] : '-');
+          const dd = document.createElement('dd');
+          dd.textContent = String(pair && pair[1] !== undefined ? pair[1] : '-');
+          dl.appendChild(dt);
+          dl.appendChild(dd);
+        });
+        details.appendChild(dl);
+        layersList.appendChild(details);
+      });
+    }
+    layersSection.appendChild(layersList);
+    el.modalBody.appendChild(layersSection);
+
+    // 3) Hex + ASCII dökümü (textContent ile XSS-güvenli)
+    const hexInfo = data.hex || { lines: [], length: 0, truncated: false };
+    const hexSection = document.createElement('section');
+    const hexHeading = document.createElement('div');
+    hexHeading.className = 'inspector-section-title';
+    const hexTitle = document.createElement('span');
+    hexTitle.textContent = 'Hex + ASCII';
+    const hexMeta = document.createElement('span');
+    hexMeta.className = 'inspector-section-meta';
+    const totalLen = Number(hexInfo.length || 0);
+    hexMeta.textContent = hexInfo.truncated
+      ? `${totalLen.toLocaleString('tr-TR')} bayt (ilk 4096 bayt gösteriliyor)`
+      : `${totalLen.toLocaleString('tr-TR')} bayt`;
+    hexHeading.appendChild(hexTitle);
+    hexHeading.appendChild(hexMeta);
+    hexSection.appendChild(hexHeading);
+
+    const lines = Array.isArray(hexInfo.lines) ? hexInfo.lines : [];
+    if (lines.length > 0) {
+      const pre = document.createElement('pre');
+      pre.className = 'hex-pre';
+      pre.textContent = lines.join('\n');
+      hexSection.appendChild(pre);
+    } else {
+      const noneHex = document.createElement('div');
+      noneHex.className = 'payload-none';
+      noneHex.textContent = 'Ham bayt verisi yok.';
+      hexSection.appendChild(noneHex);
+    }
+    el.modalBody.appendChild(hexSection);
+  }
+
+  function renderFollowStreamData(data) {
+    if (!el.modalBody || !data) return;
+
+    el.modalTitle.textContent = `KONUŞMA TAKİBİ · ${data.protocol || 'STREAM'}`;
+    if (el.modalMetaLine) {
+      el.modalMetaLine.textContent = '';
+      const span = document.createElement('span');
+      const pktCnt = Number(data.packet_count || 0).toLocaleString('tr-TR');
+      const totalB = Number(data.total_bytes || 0).toLocaleString('tr-TR');
+      span.textContent = `${data.client || '-'} ⇄ ${data.server || '-'} · ${pktCnt} paket · ${totalB} B`;
+      el.modalMetaLine.appendChild(span);
+    }
+
+    el.modalBody.textContent = '';
+
+    // Halka tampon sınırı notu
+    const bufferNote = document.createElement('div');
+    bufferNote.className = 'stream-note';
+    bufferNote.textContent =
+      'Not: Akış yalnızca bellekteki son 500 paketlik halka tampondan oluşturulur; uzun konuşmaların daha eski parçaları eksik olabilir.';
+    el.modalBody.appendChild(bufferNote);
+
+    if (data.truncated) {
+      const truncNote = document.createElement('div');
+      truncNote.className = 'stream-note is-warn';
+      truncNote.textContent =
+        'Uyarı: Konuşma yükü 256 KB üst sınırına ulaştığı için kalan kısım kesildi.';
+      el.modalBody.appendChild(truncNote);
+    }
+
+    const segments = Array.isArray(data.segments) ? data.segments : [];
+    if (segments.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'payload-none';
+      empty.textContent =
+        'Bu konuşmada uygulama yükü (payload) içeren paket bulunamadı (yalnızca el sıkışma veya kontrol paketleri olabilir).';
+      el.modalBody.appendChild(empty);
+      return;
+    }
+
+    const list = document.createElement('div');
+    list.className = 'stream-list';
+    segments.forEach((seg) => {
+      const isClient = seg.dir === 'client';
+      const card = document.createElement('div');
+      card.className = `stream-seg ${isClient ? 'stream-client' : 'stream-server'}`;
+
+      const head = document.createElement('div');
+      head.className = 'stream-seg-head';
+      const dirLabel = document.createElement('span');
+      dirLabel.textContent = isClient ? 'İstemci → Sunucu' : 'Sunucu → İstemci';
+      const sizeLabel = document.createElement('span');
+      sizeLabel.textContent = `${Number(seg.bytes || 0).toLocaleString('tr-TR')} B`;
+      head.appendChild(dirLabel);
+      head.appendChild(sizeLabel);
+
+      const pre = document.createElement('pre');
+      pre.className = 'stream-pre';
+      pre.textContent = String(seg.text || '');
+
+      card.appendChild(head);
+      card.appendChild(pre);
+      list.appendChild(card);
+    });
+    el.modalBody.appendChild(list);
+  }
+
+  async function openFollowStreamView() {
+    if (!state.selectedPacket) return;
+    const pkt = state.selectedPacket;
+    const seq = ++inspectorRequestSeq;
+
+    state.inspectorMode = 'stream';
+    if (el.inspectorPanel) el.inspectorPanel.classList.add('is-stream-view');
+    if (el.modalStreamBackBtn) el.modalStreamBackBtn.classList.remove('hidden');
+    if (el.modalFollowStreamBtn) el.modalFollowStreamBtn.classList.add('hidden');
+    el.modalTitle.textContent = `KONUŞMA TAKİBİ · PAKET #${pkt.id}`;
+    renderInspectorLoading('Konuşma akışı tampondaki paketlerden birleştiriliyor...');
+
+    try {
+      const res = await fetch(`/api/packets/${encodeURIComponent(pkt.id)}/stream`);
+      const data = await res.json().catch(() => ({ ok: false, error: 'Sunucu yanıtı okunamadı.' }));
+      if (seq !== inspectorRequestSeq || state.inspectorMode !== 'stream') return;
+      if (!res.ok || !data.ok) {
+        renderInspectorError(
+          data.error ||
+            (res.status === 404
+              ? 'Bu paket artık son 500 paketlik halka tampondan çıktığı için konuşma takip edilemiyor.'
+              : 'Konuşma akışı oluşturulamadı.')
+        );
+        return;
+      }
+      renderFollowStreamData(data);
+    } catch (_) {
+      if (seq !== inspectorRequestSeq) return;
+      renderInspectorError('Konuşma akışı alınırken sunucuya ulaşılamadı.');
+    }
+  }
+
+  async function openPacketModal(pkt) {
+    if (!pkt || !el.packetModal) return;
+    const seq = ++inspectorRequestSeq;
+    state.selectedPacket = pkt;
+    state.inspectorMode = 'inspect';
+    state.inspectorData = null;
+
+    if (el.inspectorPanel) el.inspectorPanel.classList.remove('is-stream-view');
+    if (el.modalStreamBackBtn) el.modalStreamBackBtn.classList.add('hidden');
+    if (el.modalFollowStreamBtn) el.modalFollowStreamBtn.classList.remove('hidden');
+
+    el.modalTitle.textContent = `PAKET #${pkt.id} · İNCELEYİCİ`;
+    const proto = pkt.protocol || 'OTHER';
+    el.modalProtoBadge.textContent = proto;
+    el.modalProtoBadge.className = protoClass(proto);
+    renderInspectorHeaderMeta(pkt);
+    setFollowStreamButtonState(null, true);
+    renderInspectorLoading('Paket katmanları ve hex dökümü yükleniyor...');
 
     const wasHidden = el.packetModal.classList.contains('hidden');
     if (wasHidden) modalReturnFocus = document.activeElement;
     el.packetModal.classList.remove('hidden');
     el.closeModalBtn.focus();
+
+    try {
+      const res = await fetch(`/api/packets/${encodeURIComponent(pkt.id)}/inspect`);
+      const data = await res.json().catch(() => ({ ok: false, error: 'Sunucu yanıtı okunamadı.' }));
+      if (seq !== inspectorRequestSeq) return;
+      if (!res.ok || !data.ok) {
+        setFollowStreamButtonState(null, false);
+        renderInspectorError(
+          data.error ||
+            (res.status === 404
+              ? 'Bu paket artık son 500 paketlik halka tampondan çıktığı için incelenemiyor.'
+              : 'Paket detayları alınamadı.')
+        );
+        return;
+      }
+      state.inspectorData = data;
+      renderInspectorView(data);
+    } catch (_) {
+      if (seq !== inspectorRequestSeq) return;
+      setFollowStreamButtonState(null, false);
+      renderInspectorError('Paket inceleme servisine ulaşılamadı.');
+    }
   }
 
   function closePacketModal() {
+    if (!el.packetModal) return;
     const wasOpen = !el.packetModal.classList.contains('hidden');
+    inspectorRequestSeq += 1;
     el.packetModal.classList.add('hidden');
+    if (el.inspectorPanel) el.inspectorPanel.classList.remove('is-stream-view');
     state.selectedPacket = null;
+    state.inspectorMode = 'inspect';
+    state.inspectorData = null;
     if (wasOpen && modalReturnFocus && document.contains(modalReturnFocus)) {
       modalReturnFocus.focus();
     }
@@ -2034,10 +2518,48 @@
         </div>
       </dl>
 
+      <div class="intel-card">
+        <div class="rdns-row">
+          <div class="kv-label" style="margin-bottom:0">Ters DNS (PTR)</div>
+          <button id="intelRdnsBtn" type="button" class="btn btn-xs" data-ip="${escapeHtml(data.ip || '')}">Sorgula</button>
+        </div>
+        <div id="intelRdnsVal" class="intel-note">İsteğe bağlı — tıkladığınızda sistem DNS çözümleyicinize PTR sorgusu gönderilir.</div>
+      </div>
+
       ${repHtml}
 
       <div class="intel-note">${escapeHtml(cacheTag)}</div>
     `;
+
+    const rdnsBtn = el.intelDrawerBody.querySelector('#intelRdnsBtn');
+    const rdnsVal = el.intelDrawerBody.querySelector('#intelRdnsVal');
+    if (rdnsBtn && rdnsVal) {
+      rdnsBtn.addEventListener('click', async () => {
+        const targetIp = rdnsBtn.dataset.ip;
+        if (!targetIp) return;
+        rdnsBtn.disabled = true;
+        rdnsVal.className = 'intel-note';
+        rdnsVal.textContent = 'PTR kaydı sorgulanıyor...';
+        try {
+          const res = await fetch(`/api/rdns/${encodeURIComponent(targetIp)}`);
+          const rdata = await res.json().catch(() => ({ ok: false }));
+          if (!res.ok || !rdata.ok) {
+            rdnsVal.textContent = rdata.error || 'Ters DNS sorgusu başarısız oldu.';
+          } else if (rdata.hostname) {
+            rdnsVal.className = 'rdns-val';
+            rdnsVal.textContent = rdata.cached
+              ? `${rdata.hostname} (önbellek)`
+              : rdata.hostname;
+          } else {
+            rdnsVal.textContent = 'Bu IP için PTR alan adı kaydı bulunamadı.';
+          }
+        } catch (_) {
+          rdnsVal.textContent = 'Ters DNS servisine ulaşılamadı.';
+        } finally {
+          rdnsBtn.disabled = false;
+        }
+      });
+    }
   }
 
   async function openIntelDrawer(ip) {
@@ -2371,6 +2893,9 @@
     renderPacketTable();
     renderAlertsList();
     updateStatsCards();
+    if (isReload || state.activeTab === 'charts') {
+      fetchTimeline();
+    }
   }
 
   function connectWebSocket() {
@@ -2495,7 +3020,7 @@
       el.exportPcapBtn.addEventListener('click', exportPcapFile);
     }
 
-    // Export Report açılır menüsü
+    // Rapor İndir açılır menüsü
     if (el.exportReportBtn && el.exportReportMenu) {
       el.exportReportBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -2660,9 +3185,24 @@
       }
     });
 
-    // Paket detay modalı
+    // Paket inceleyici & konuşma takibi çekmecesi
     el.closeModalBtn.addEventListener('click', closePacketModal);
     el.modalCloseFooterBtn.addEventListener('click', closePacketModal);
+    if (el.modalFollowStreamBtn) {
+      el.modalFollowStreamBtn.addEventListener('click', openFollowStreamView);
+    }
+    if (el.modalStreamBackBtn) {
+      el.modalStreamBackBtn.addEventListener('click', () => {
+        if (state.inspectorData) {
+          renderInspectorView(state.inspectorData);
+        } else if (state.selectedPacket) {
+          openPacketModal(state.selectedPacket);
+        }
+      });
+    }
+    if (el.timelineBytesToggle) {
+      el.timelineBytesToggle.addEventListener('click', toggleTimelineBytes);
+    }
     el.packetModal.addEventListener('click', (ev) => {
       if (ev.target === el.packetModal) closePacketModal();
     });
@@ -2688,6 +3228,7 @@
   function bootstrap() {
     ensureBootMessage();
     initProtocolChart();
+    initTimelineChart();
     updateAIModeUI();
     updateAIProviderUI();
     updateUnreadAlertsBadge();

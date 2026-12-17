@@ -9,8 +9,9 @@ tümü VE / AND mantığıyla birleştirilir):
     - alert:true|false            (paketin IDS uyarısı tetikleyip tetiklemediği)
 
 Bilinen öneklerle başlamayan diğer tüm kelimeler; src/dst IP, port, protokol,
-TCP bayrakları, bilgi (info) ve DNS sorgusu alanlarında büyük/küçük harf duyarsız
-alt metin (substring) araması olarak değerlendirilir.
+TCP bayrakları, bilgi (info), DNS sorgusu, TLS SNI ve bilinen alan adı
+(remote_hostname) alanlarında büyük/küçük harf duyarsız alt metin araması
+olarak değerlendirilir.
 
 Geçersiz belirteç değerleri istisna (exception) fırlatmaz; bunun yerine `Filter.errors`
 listesinde kullanıcıya gösterilebilir Türkçe hata mesajları döner.
@@ -264,6 +265,8 @@ def matches(packet_dict: dict[str, Any], flt: Filter) -> bool:
             packet_dict.get("info"),
             packet_dict.get("tcp_flags"),
             packet_dict.get("dns_query"),
+            packet_dict.get("sni"),
+            packet_dict.get("remote_hostname"),
         ):
             if field_val is not None and field_val != "":
                 parts.append(str(field_val))

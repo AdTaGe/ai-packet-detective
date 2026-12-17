@@ -19,6 +19,7 @@ import ipaddress
 import json
 import logging
 import os
+import socket
 import threading
 import time
 import urllib.error
@@ -27,6 +28,8 @@ import urllib.request
 from collections import OrderedDict
 from typing import Any
 
+from backend.parser import sanitize_hostname
+
 logger = logging.getLogger(__name__)
 
 GEOIP_ENDPOINT = "http://ip-api.com/json/{ip}?fields=status,message,country,countryCode,regionName,city,isp,org,as,query"
@@ -34,6 +37,9 @@ ABUSEIPDB_ENDPOINT = "https://api.abuseipdb.com/api/v2/check"
 REQUEST_TIMEOUT_SECONDS = 5.0
 CACHE_TTL_SECONDS = 3600.0  # 1 saat
 CACHE_MAX_ENTRIES = 512
+RDNS_TIMEOUT_SECONDS = 2.0
+RDNS_CACHE_TTL_SECONDS = 3600.0  # 1 saat
+RDNS_CACHE_MAX_ENTRIES = 1024
 
 # RFC 5737 dokümantasyon ağları ve RFC 6598 CGNAT (Python sürümleri arası tutarlılık için açık liste)
 _DOC_NETWORKS = (
@@ -77,6 +83,8 @@ class ThreatIntelService:
         self._lock = threading.Lock()
         # (canonical_ip, has_abuse_key) -> (expires_at, payload_dict)
         self._cache: OrderedDict[tuple[str, bool], tuple[float, dict[str, Any]]] = OrderedDict()
+        # canonical_ip -> (expires_at, hostname | None) ters DNS (PTR) önbelleği
+        self._rdns_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
 
     @staticmethod
     def _get_abuseipdb_key() -> str:
@@ -135,6 +143,83 @@ class ThreatIntelService:
         """Bellek önbelleğini temizler (test veya oturum sıfırlama için)."""
         with self._lock:
             self._cache.clear()
+            self._rdns_cache.clear()
+
+    def _rdns_cache_get(self, canonical_ip: str) -> tuple[bool, str | None]:
+        """Ters DNS önbelleğinden (bulundu_mu, hostname) döner; süresi dolduysa siler."""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._rdns_cache.get(canonical_ip)
+            if entry is None:
+                return False, None
+            expires_at, hostname = entry
+            if now >= expires_at:
+                self._rdns_cache.pop(canonical_ip, None)
+                return False, None
+            self._rdns_cache.move_to_end(canonical_ip)
+            return True, hostname
+
+    def _rdns_cache_set(self, canonical_ip: str, hostname: str | None) -> None:
+        """Ters DNS sonucunu (başarısız/None dahil) 1 saatlik LRU önbelleğe yazar."""
+        expires_at = time.monotonic() + RDNS_CACHE_TTL_SECONDS
+        with self._lock:
+            self._rdns_cache[canonical_ip] = (expires_at, hostname)
+            self._rdns_cache.move_to_end(canonical_ip)
+            while len(self._rdns_cache) > RDNS_CACHE_MAX_ENTRIES:
+                self._rdns_cache.popitem(last=False)
+
+    async def reverse_dns(self, raw_ip: str) -> dict[str, Any]:
+        """
+        Yalnızca talep üzerine (on-demand) ters DNS (PTR) sorgusu yapar.
+        Özel, loopback, dokümantasyon ve genel olmayan IP'lerde hiçbir ağ çağrısı yapmaz.
+        """
+        cleaned = (raw_ip or "").strip()
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError as exc:
+            raise ThreatIntelError("Geçersiz IP adresi biçimi.", status_code=400, code="INVALID_IP") from exc
+
+        canonical_ip = str(addr)
+
+        # Özel / dokümantasyon / loopback / genel olmayan IP'lerde PTR sorgusu atma
+        if self._classify_non_public(addr) is not None:
+            return {
+                "ok": True,
+                "ip": canonical_ip,
+                "hostname": None,
+                "source": None,
+                "cached": False,
+            }
+
+        found, cached_host = self._rdns_cache_get(canonical_ip)
+        if found:
+            return {
+                "ok": True,
+                "ip": canonical_ip,
+                "hostname": cached_host,
+                "source": "rdns" if cached_host else None,
+                "cached": True,
+            }
+
+        hostname: str | None = None
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(socket.gethostbyaddr, canonical_ip),
+                timeout=RDNS_TIMEOUT_SECONDS,
+            )
+            if res and isinstance(res, tuple) and res[0]:
+                hostname = sanitize_hostname(str(res[0]), strip_trailing_dot=True)
+        except (socket.herror, socket.gaierror, TimeoutError, asyncio.TimeoutError, OSError):
+            hostname = None
+
+        self._rdns_cache_set(canonical_ip, hostname)
+        return {
+            "ok": True,
+            "ip": canonical_ip,
+            "hostname": hostname,
+            "source": "rdns" if hostname else None,
+            "cached": False,
+        }
 
     def _query_geoip(self, canonical_ip: str) -> dict[str, Any]:
         """ip-api.com üzerinden GeoIP ve ISP/ASN bilgisi sorgular."""

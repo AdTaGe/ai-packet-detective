@@ -28,13 +28,15 @@ import math
 import os
 import socket
 import threading
-from collections import Counter, deque
+import time
+from collections import Counter, OrderedDict, deque
 from datetime import datetime
 from typing import Any, Callable, Iterable
 
 import psutil
 
 from backend.anomaly_detector import AnomalyDetector
+from backend.parser import extract_sni, sanitize_hostname
 
 # Scapy importu: Npcap yoksa uyarı verebilir ama modül yüklemesini kırmamalı.
 try:
@@ -121,6 +123,10 @@ class PacketSniffer:
     MAX_TRACKED_TALKERS = 20_000
     # Rapor için oturumdaki tüm uyarıların hafif kopyası (üst sınır güvenlik ağıdır)
     MAX_ALERT_LOG = 10_000
+    # SNI / ters DNS alan adı haritası üst sınırı (LRU)
+    MAX_HOSTNAMES = 2048
+    # Zaman çizelgesi saniyelik kovalar (son 1 saat = 3600 sn)
+    MAX_TIMELINE_BUCKETS = 3600
 
     def __init__(
         self,
@@ -153,6 +159,11 @@ class PacketSniffer:
         self._protocol_counts: Counter[str] = Counter()
         self._talker_counts: Counter[str] = Counter()
         self._alert_total: int = 0
+
+        # IP -> {"hostname": ..., "source": "sni"|"rdns"} sınırlı LRU haritası
+        self._hostnames: OrderedDict[str, dict[str, str]] = OrderedDict()
+        # int(epoch_saniye) -> [paket_sayısı, bayt_sayısı] zaman çizelgesi kovaları
+        self._timeline_buckets: OrderedDict[int, list[int]] = OrderedDict()
 
         # Veri kaynağı: None (boş oturum) | "live" (canlı yakalama) | "pcap" (çevrimdışı dosya)
         self._source_kind: str | None = None
@@ -571,6 +582,8 @@ class PacketSniffer:
             self._packet_counter = 0
             self._protocol_counts.clear()
             self._talker_counts.clear()
+            self._hostnames.clear()
+            self._timeline_buckets.clear()
             self._alert_total = 0
             self._session_started_at = None
             # PCAP oturumu temizlendiyse dosya adı etiketi de anlamını yitirir
@@ -672,11 +685,26 @@ class PacketSniffer:
             parsed["has_alert"] = True
             parsed["alert_ids"] = [a["id"] for a in triggered_alerts if a.get("id") is not None]
 
+        bucket_ts = (
+            int(capture_time)
+            if (capture_time is not None and math.isfinite(capture_time) and capture_time > 0)
+            else int(time.time())
+        )
+        pkt_len = int(parsed.get("length") or 0)
+
         with self._lock:
             self._packets.append(parsed)
             self._raw_packets.append(raw_packet)
             self._protocol_counts[parsed["protocol"]] += 1
             self._count_talkers(parsed)
+            bucket = self._timeline_buckets.get(bucket_ts)
+            if bucket is None:
+                self._timeline_buckets[bucket_ts] = [1, pkt_len]
+                while len(self._timeline_buckets) > self.MAX_TIMELINE_BUCKETS:
+                    self._timeline_buckets.popitem(last=False)
+            else:
+                bucket[0] += 1
+                bucket[1] += pkt_len
             if parsed.get("dns_query"):
                 self._dns_queries.append(
                     {
@@ -856,6 +884,8 @@ class PacketSniffer:
             icmp_type: int | None = None
             icmp_code: int | None = None
             ttl: int | None = None
+            sni: str | None = None
+            remote_hostname: str | None = None
 
             # --- Katman 2: ARP Paketi (IP <-> MAC eşleme protokolü) ---
             if pkt.haslayer(ARP):
@@ -937,6 +967,21 @@ class PacketSniffer:
                         payload_preview = self._extract_safe_payload(raw_bytes)
                         info = f"TCP {tcp_flags} -> {dst_port}"
 
+                    # Herhangi bir TCP portunda TLS ClientHello SNI kontrolü (yalnızca ilk segment)
+                    tcp_payload = raw_bytes
+                    if not tcp_payload and not pkt.haslayer(DNS) and tcp.payload:
+                        if getattr(tcp.payload, "name", "") != "Padding":
+                            try:
+                                tcp_payload = bytes(tcp.payload)
+                            except Exception:
+                                tcp_payload = b""
+                    if tcp_payload:
+                        detected_sni = extract_sni(tcp_payload)
+                        if detected_sni:
+                            sni = detected_sni
+                            payload_preview = ""
+                            info = f"TLS ClientHello · sni: {detected_sni}"
+
                 # --- UDP (Bağlantısız Hızlı Taşıma Katmanı) ---
                 elif pkt.haslayer(UDP):
                     udp = pkt[UDP]
@@ -958,6 +1003,15 @@ class PacketSniffer:
                 else:
                     info = pkt.summary()[:120]
 
+            # SNI haritasını güncelle ve dış tarafın bilinen alan adını çöz (önce dst, sonra src)
+            with self._lock:
+                if sni and dst_ip and dst_ip != "-":
+                    self._set_hostname_locked(dst_ip, sni, "sni")
+                remote_hostname = (
+                    self._lookup_hostname_locked(dst_ip)
+                    or self._lookup_hostname_locked(src_ip)
+                )
+
             return {
                 "id": pkt_id,
                 "timestamp": timestamp,
@@ -978,6 +1032,8 @@ class PacketSniffer:
                 "icmp_type": icmp_type,  # 8: Echo Request, 0: Echo Reply, None: ICMP değil
                 "icmp_code": icmp_code,
                 "ttl": ttl,
+                "sni": sni,
+                "remote_hostname": remote_hostname,
                 "has_alert": False,
                 "alert_ids": [],
             }
@@ -1060,6 +1116,108 @@ class PacketSniffer:
         """PCAP dışa aktarımı için tampondaki ham Scapy paketlerinin kopyasını döner."""
         with self._lock:
             return list(self._raw_packets)
+
+    def _set_hostname_locked(self, ip: str, hostname: str, source: str) -> None:
+        """IP -> alan adı LRU haritasını günceller (kilit çağıran tarafta tutulur)."""
+        clean_host = sanitize_hostname(hostname, strip_trailing_dot=False)
+        if not ip or ip == "-" or not clean_host:
+            return
+        self._hostnames[ip] = {"hostname": clean_host, "source": source}
+        self._hostnames.move_to_end(ip)
+        while len(self._hostnames) > self.MAX_HOSTNAMES:
+            self._hostnames.popitem(last=False)
+
+    def _lookup_hostname_locked(self, ip: str | None) -> str | None:
+        """LRU haritasında IP için bilinen alan adını döner (kilit çağıran tarafta tutulur)."""
+        if not ip or ip == "-":
+            return None
+        entry = self._hostnames.get(ip)
+        if entry is None:
+            return None
+        self._hostnames.move_to_end(ip)
+        return entry.get("hostname")
+
+    def set_hostname(self, ip: str, hostname: str, source: str = "rdns") -> None:
+        """IP -> alan adı haritasına thread-safe kayıt ekler (ör. on-demand ters DNS sonucu)."""
+        with self._lock:
+            self._set_hostname_locked(ip, hostname, source)
+
+    def get_hostname(self, ip: str) -> dict[str, str] | None:
+        """Haritada kayıtlı alan adı kaydını (hostname, source) thread-safe döner."""
+        with self._lock:
+            entry = self._hostnames.get(ip)
+            if entry is None:
+                return None
+            self._hostnames.move_to_end(ip)
+            return dict(entry)
+
+    def get_packet_and_raw(self, packet_id: int) -> tuple[dict[str, Any], Any] | None:
+        """
+        Hizalı `_packets` ve `_raw_packets` tamponlarından verilen kimliğe sahip
+        ayrıştırılmış sözlüğü ve ham Scapy paketini döner; tampondan düştüyse None.
+        """
+        with self._lock:
+            for parsed, raw_pkt in zip(self._packets, self._raw_packets):
+                if parsed.get("id") == packet_id:
+                    return dict(parsed), raw_pkt
+            return None
+
+    def get_packet_and_buffer(self, packet_id: int) -> tuple[dict[str, Any], Any, list[Any]] | None:
+        """
+        Follow Stream için hedef paketi ve tampondaki tüm ham paketlerin tutarlı anlık
+        kopyasını tek kilit altında döner; paket tampondan düştüyse None.
+        """
+        with self._lock:
+            for parsed, raw_pkt in zip(self._packets, self._raw_packets):
+                if parsed.get("id") == packet_id:
+                    return dict(parsed), raw_pkt, list(self._raw_packets)
+            return None
+
+    def get_timeline(self) -> dict[str, Any]:
+        """
+        Oturumun tamamı için saniyelik (veya >600 sn ise birleştirilmiş) paket/sn ve
+        bayt/sn zaman serisini döner. Aradaki boş saniyeler 0 ile doldurulur.
+        """
+        with self._lock:
+            buckets = {ts: (cnt[0], cnt[1]) for ts, cnt in self._timeline_buckets.items()}
+            source_kind = self._source_kind
+
+        if not buckets:
+            return {
+                "bucket_seconds": 1,
+                "points": [],
+                "source": source_kind,
+            }
+
+        min_t = min(buckets.keys())
+        max_t = max(buckets.keys())
+        span = (max_t - min_t) + 1
+        bucket_seconds = 1 if span <= 600 else math.ceil(span / 600)
+        num_buckets = ((max_t - min_t) // bucket_seconds) + 1
+
+        pkt_sums = [0] * num_buckets
+        byte_sums = [0] * num_buckets
+        for ts, (pkts, byt) in buckets.items():
+            idx = (ts - min_t) // bucket_seconds
+            pkt_sums[idx] += pkts
+            byte_sums[idx] += byt
+
+        points: list[dict[str, Any]] = []
+        for i in range(num_buckets):
+            t_val = min_t + (i * bucket_seconds)
+            if bucket_seconds == 1:
+                pkt_rate: int | float = pkt_sums[i]
+                byte_rate: int | float = byte_sums[i]
+            else:
+                pkt_rate = round(pkt_sums[i] / bucket_seconds, 2)
+                byte_rate = round(byte_sums[i] / bucket_seconds, 2)
+            points.append({"t": t_val, "packets": pkt_rate, "bytes": byte_rate})
+
+        return {
+            "bucket_seconds": bucket_seconds,
+            "points": points,
+            "source": source_kind,
+        }
 
     def get_report_data(self) -> dict[str, Any]:
         """Oturum raporu için kaynak, sayaçlar, en çok konuşanlar ve TÜM uyarılar."""

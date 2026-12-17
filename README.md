@@ -22,7 +22,10 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
 ## Features
 
 - **Live capture & offline PCAP forensics:** Scapy sniffer in a background thread with instant, non-blocking stop/start; virtual Windows sub-drivers (WFP, QoS, WAN Miniport, Teredo, Bluetooth, etc.) are filtered from the adapter list. You can also upload `.pcap` / `.pcapng` captures (up to 50 MB) for offline analysis through the exact same parser and IDS pipeline, and export the active session back to `.pcap`.
-- **Protocol decoding:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines, ICMP types and a safe 200-character plaintext payload preview.
+- **Protocol decoding & TLS SNI:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines, ICMP types, a safe 200-character plaintext payload preview, and passive **TLS ClientHello SNI** extraction (no TLS decryption; reads the first TCP segment only — a ClientHello split across TCP segments is not reassembled). Discovered hostnames are cached per IP in a bounded LRU map (2,048 entries) and shown alongside subsequent packets to/from that host, and are searchable via the query bar.
+- **Packet inspector & Follow Stream:** click any packet row (or press Enter) to open a right-side inspector drawer with collapsible OSI layer breakdowns (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP, DNS, TLS SNI, Payload) and a Wireshark-style Hex + ASCII dump (up to 4,096 bytes), while keeping the one-click AI explain action. For TCP and UDP packets, **Konuşmayı Takip Et (Follow Stream)** reconstructs the bidirectional conversation (client amber, server cyan, skipping exact TCP retransmissions, capped at 256 KB) from packets still present in the 500-packet ring buffer.
+- **Live traffic timeline:** the **Protokol Dağılımı & Grafikler** tab includes a **Trafik Zaman Çizelgesi** line chart plotting session-wide packets/sec (amber) with an optional bytes/sec (cyan) overlay on a second axis, auto-aggregating spans longer than 600 s into wider per-second buckets.
+- **On-demand reverse DNS (PTR):** `GET /api/rdns/{ip}` (and the optional **Sorgula** button inside the IP threat-intel drawer) performs a manual reverse-DNS lookup via your system resolver (`socket.gethostbyaddr`, 2 s timeout, 1 h cache, global IPs only — never runs automatically per packet).
 - **Rule-based IDS** with per-rule cooldowns and capture-time sliding windows (so offline PCAPs are judged by their recorded timestamps):
   | Rule | Trigger | Severity |
   |---|---|---|
@@ -40,7 +43,7 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
   - One-click "explain this packet / alert", quick prompts and free-form chat grounded in a statistical summary of the last 500 packets.
   - Switch between **Gemini** (cloud: `gemini-2.5-pro` → `gemini-2.5-flash` with retry/fallback) and **Ollama** (local LLM, no data leaves your machine) directly from the AI panel header.
 - **Resilient AI calls:** `gemini-2.5-pro` first, automatic fallback to `gemini-2.5-flash` on 503/429 (then `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite` as a last-resort safety net for keys without 2.5 access), exponential backoff (3 attempts per model), 30 s request timeout, and a clean "service busy" message instead of raw API errors. The send button is locked while a request is in flight.
-- **NOC cockpit UI:** a single 100vh screen with KPI cards, tabbed views (live feed, IDS alerts with unread badge, protocol charts and top talkers, and read-only session history), protocol chips + structured packet query bar, auto-scroll and a packet detail modal. Built with vanilla JS, Tailwind (CDN) and Chart.js, with no build step.
+- **NOC cockpit UI:** a single 100vh screen with KPI cards, tabbed views (live feed, IDS alerts with unread badge, traffic timeline + protocol charts + top talkers, and read-only session history), protocol chips + structured packet query bar, auto-scroll, and a right-side packet inspector / Follow Stream drawer. Built with vanilla JS, Tailwind (CDN) and Chart.js, with no build step.
 - **Structured packet query bar:** filter live WebSocket packets, loaded PCAP sessions, or the server buffer (`GET /api/packets`) with `proto:`, `ip:` (including CIDR), `port:`, `alert:` and free-text terms combined with AND logic.
 - **SQLite session history:** automatically persists session summaries (source, counts, protocol breakdown, top talkers, up to 200 alerts and the latest AI summary) to local `data/history.db` on live capture stop (>0 packets) and PCAP upload, plus manual save and a read-only **Geçmiş** tab.
 - **Optional webhook alerting:** forward High and Critical live IDS alerts to Discord, Slack or any generic JSON webhook with built-in rate limiting and non-blocking delivery.
@@ -66,17 +69,18 @@ flowchart LR
 
 | Path | Role |
 |---|---|
-| `backend/main.py` | FastAPI app: REST endpoints, packet filtering, session history API, report export, WebSocket broadcaster, webhook hook |
-| `backend/sniffer.py` | Interface discovery, Scapy capture thread, shared live/offline packet parser (`has_alert`/`alert_ids`), traffic summary |
-| `backend/filters.py` | Pure packet query parser (`parse_query`, `matches`) supporting `proto:`, `ip:` (CIDR), `port:`, `alert:` and free text |
+| `backend/main.py` | FastAPI app: REST endpoints, packet inspection/stream/timeline/rDNS APIs, packet filtering, session history API, report export, WebSocket broadcaster, webhook hook |
+| `backend/sniffer.py` | Interface discovery, Scapy capture thread, shared live/offline packet parser (SNI, LRU hostname map, per-second timeline buckets, `has_alert`/`alert_ids`), traffic summary |
+| `backend/parser.py` | Pure stateless packet parser: hand-written TLS ClientHello SNI extractor, OSI layer dissector, Hex + ASCII dumper, TCP/UDP Follow Stream reconstructor |
+| `backend/filters.py` | Pure packet query parser (`parse_query`, `matches`) supporting `proto:`, `ip:` (CIDR), `port:`, `alert:` and free text (including SNI & hostnames) |
 | `backend/database.py` | Local SQLite session history store (`data/history.db`) with parameterized queries and thread lock |
 | `backend/notifier.py` | Optional rate-limited Discord/Slack/generic JSON webhook notifier for High/Critical live alerts |
 | `backend/pcap_handler.py` | Offline `.pcap`/`.pcapng` validation, streaming ingestion and `.pcap` export |
-| `backend/threat_intel.py` | On-demand GeoIP (`ip-api.com`, plain HTTP) and optional AbuseIPDB lookup with 1 h TTL cache |
+| `backend/threat_intel.py` | On-demand GeoIP (`ip-api.com`, plain HTTP), optional AbuseIPDB lookup, and on-demand reverse DNS (`socket.gethostbyaddr`) with 1 h TTL caches |
 | `backend/anomaly_detector.py` | Rule-based IDS engine (6 rules) with wall-clock / capture-time sliding windows and cooldowns |
 | `backend/ai_analyzer.py` | Gemini client (retry/fallback) and local Ollama client with shared SOC/Education prompts |
 | `static/` | Single-page cockpit (`index.html`, `app.js`, `style.css`, `logo.png`) |
-| `tests/` | Offline `pytest` suite (`test_ids_rules.py`, `test_filters.py`, `test_database.py`, `test_pcap_handler.py`, `test_notifier.py`, `test_ai_fallback.py`, `test_toolkit.py`) and live-server script (`live_endpoints.py`) |
+| `tests/` | Offline `pytest` suite (`test_ids_rules.py`, `test_filters.py`, `test_database.py`, `test_pcap_handler.py`, `test_notifier.py`, `test_ai_fallback.py`, `test_parser.py`, `test_stream.py`, `test_toolkit.py`) and live-server script (`live_endpoints.py`) |
 
 ### API
 
@@ -89,7 +93,10 @@ flowchart LR
 | `POST` | `/api/sniffer/stop` | Stop capture (returns immediately; auto-saves session history if >0 packets) |
 | `POST` | `/api/sniffer/clear` | Clear buffers, alerts, counters and last AI report summary |
 | `GET` | `/api/stats` | Traffic summary used as AI context |
+| `GET` | `/api/timeline` | Per-second (or auto-merged) packet/sec and bytes/sec session timeline |
 | `GET` | `/api/packets` | Filter buffered packets (`?q=<query>&limit=500`); returns `400` with `errors` for invalid queries |
+| `GET` | `/api/packets/{id}/inspect` | OSI layer breakdown, Hex + ASCII dump (up to 4 KB) and stream availability for a buffered packet (`404` if evicted) |
+| `GET` | `/api/packets/{id}/stream` | Follow Stream reconstruction for a buffered TCP/UDP conversation (256 KB cap; `404` if evicted, `400` if non-TCP/UDP) |
 | `POST` | `/api/history/save` | Manually save the current session summary to SQLite history |
 | `GET` | `/api/history` | List saved session summaries (newest first, lightweight metadata) |
 | `GET` | `/api/history/{id}` | Get full stored session summary (protocols, top talkers, alerts, AI summary) |
@@ -97,6 +104,7 @@ flowchart LR
 | `POST` | `/api/pcap/upload` | Upload raw `.pcap`/`.pcapng` bytes (`application/octet-stream`, optional `?filename=`, max 50 MB; auto-saves history) |
 | `GET` | `/api/pcap/export` | Download captured session packets as `.pcap` |
 | `GET` | `/api/intel/{ip}` | On-demand GeoIP + optional AbuseIPDB reputation lookup (private IPs answered locally) |
+| `GET` | `/api/rdns/{ip}` | On-demand reverse DNS (PTR) lookup via system resolver (1 h cache; global IPs only, private/doc IPs return `null`) |
 | `GET` | `/api/report` | Download session report (`?format=json\|csv\|md`) |
 | `POST` | `/api/ai/chat` | `{ "question", "mode": "soc" \| "egitim", "provider": "gemini" \| "ollama" }` |
 | `POST` | `/api/ai/explain-packet` | `{ "packet", "alert"?, "mode", "provider" }` |
@@ -161,11 +169,11 @@ Open <http://127.0.0.1:8000>, pick your adapter, press **Başlat** (Start) and w
 You do not need Npcap or Administrator privileges to analyze existing `.pcap` or `.pcapng` files:
 
 1. Start the server normally (`python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000`).
-2. Make sure live capture is stopped, then click **Upload PCAP** in the top bar and pick a `.pcap` or `.pcapng` file (up to 50 MB).
-3. Every packet is decoded and checked by the IDS using its original capture timestamp (`pkt.time`). The table shows the last 500 packets while KPI totals, protocol stats, top talkers and alerts reflect the whole file.
-4. Use **Export PCAP** to save the current session's raw packets or **Export Report** (`JSON`, `CSV`, `Markdown`) to export a full summary.
+2. Make sure live capture is stopped, then click **PCAP Yükle** in the top bar and pick a `.pcap` or `.pcapng` file (up to 50 MB).
+3. Every packet is decoded and checked by the IDS using its original capture timestamp (`pkt.time`). The table shows the last 500 packets while KPI totals, traffic timeline, protocol stats, top talkers and alerts reflect the whole file.
+4. Use **PCAP Kaydet** to save the current session's raw packets or **Rapor İndir** (`JSON`, `CSV`, `Markdown`) to export a full summary.
 
-> **Privacy note on GeoIP:** clicking an external IP sends only that IP address to `ip-api.com` over plain HTTP (their free tier is HTTP-only) and, if `ABUSEIPDB_API_KEY` is set, to `api.abuseipdb.com` over HTTPS. Lookups only happen on click and never run automatically in the background.
+> **Privacy note on GeoIP & Reverse DNS:** clicking an external IP sends only that IP address to `ip-api.com` over plain HTTP (their free tier is HTTP-only) and, if `ABUSEIPDB_API_KEY` is set, to `api.abuseipdb.com` over HTTPS. Clicking **Sorgula** for Reverse DNS (or calling `GET /api/rdns/{ip}`) sends a PTR query for that global IP to your system DNS resolver. Neither lookup runs automatically in the background.
 
 ## Packet query bar
 
@@ -177,7 +185,7 @@ The search input above the packet table (and `GET /api/packets?q=...`) supports 
 | `ip:<addr>` | Exact IPv4/IPv6 or CIDR subnet against `src_ip` or `dst_ip` | `ip:192.0.2.10`, `ip:192.0.2.0/24` |
 | `port:<n>` | Source or destination port (`0`–`65535`) | `port:443` |
 | `alert:<bool>` | Whether the packet triggered an IDS alert (`true` or `false`) | `alert:true` |
-| `<text>` | Case-insensitive substring across IPs, ports, protocol, TCP flags, info and DNS query | `example.com` |
+| `<text>` | Case-insensitive substring across IPs, ports, protocol, TCP flags, info, DNS query, TLS SNI and resolved hostname | `example.com` |
 
 Combined example: `proto:dns ip:192.0.2.0/24 port:53 alert:true example.org`
 

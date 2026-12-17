@@ -43,6 +43,12 @@ from backend.ai_analyzer import AIAnalyzer  # noqa: E402
 from backend.database import SessionHistoryDB  # noqa: E402
 from backend.filters import matches as packet_matches, parse_query  # noqa: E402
 from backend.notifier import WebhookNotifier  # noqa: E402
+from backend.parser import (  # noqa: E402
+    _extract_flow_tuple,
+    dissect_layers,
+    hex_dump,
+    reconstruct_stream,
+)
 from backend.pcap_handler import (  # noqa: E402
     MAX_PCAP_BYTES,
     PCAP_MEDIA_TYPE,
@@ -552,6 +558,12 @@ async def get_stats() -> dict[str, Any]:
     return {"ok": True, "summary": sniffer.get_traffic_summary()}
 
 
+@app.get("/api/timeline")
+async def get_timeline() -> dict[str, Any]:
+    """Oturum boyunca saniyelik (veya birleştirilmiş) paket/sn ve bayt/sn zaman serisini döner."""
+    return {"ok": True, **sniffer.get_timeline()}
+
+
 @app.get("/api/packets")
 async def get_filtered_packets(
     q: str = Query(
@@ -588,6 +600,73 @@ async def get_filtered_packets(
             "errors": [],
         },
     )
+
+
+@app.get("/api/packets/{packet_id}/inspect")
+async def inspect_packet(packet_id: int) -> JSONResponse:
+    """
+    Halka tampondaki bir paketin katman katman ayrıştırılmış alanlarını,
+    Hex + ASCII dökümünü ve konuşma takibi (Follow Stream) uygunluğunu döner.
+    """
+    found = sniffer.get_packet_and_raw(packet_id)
+    if found is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "ok": False,
+                "error": "Bu paket artık son 500 paketlik halka tampondan çıktığı için incelenemiyor.",
+            },
+        )
+
+    parsed, raw_pkt = found
+
+    def _build_inspection() -> dict[str, Any]:
+        layers = dissect_layers(raw_pkt)
+        try:
+            raw_bytes = bytes(raw_pkt)
+        except Exception:
+            raw_bytes = b""
+        hex_info = hex_dump(raw_bytes)
+        flow = _extract_flow_tuple(raw_pkt)
+        stream_info = {
+            "available": flow is not None,
+            "protocol": flow[0] if flow is not None else None,
+        }
+        return {
+            "ok": True,
+            "packet": parsed,
+            "layers": layers,
+            "hex": hex_info,
+            "stream": stream_info,
+        }
+
+    payload = await asyncio.to_thread(_build_inspection)
+    return JSONResponse(status_code=200, content=payload)
+
+
+@app.get("/api/packets/{packet_id}/stream")
+async def follow_packet_stream(packet_id: int) -> JSONResponse:
+    """Seçilen TCP veya UDP paketinin tampondaki konuşma akışını yeniden kurar (Follow Stream)."""
+    found = sniffer.get_packet_and_buffer(packet_id)
+    if found is None:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "ok": False,
+                "error": "Bu paket artık son 500 paketlik halka tampondan çıktığı için konuşma takip edilemiyor.",
+            },
+        )
+
+    _parsed, raw_pkt, raw_buffer = found
+    try:
+        stream_data = await asyncio.to_thread(reconstruct_stream, raw_pkt, raw_buffer)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": str(exc)},
+        )
+
+    return JSONResponse(status_code=200, content={"ok": True, **stream_data})
 
 
 @app.post("/api/history/save")
@@ -762,6 +841,26 @@ async def get_ip_intel(ip: str) -> JSONResponse:
         return JSONResponse(
             status_code=500,
             content={"ok": False, "code": "INTEL_ERROR", "error": "IP istihbarat sorgusu sırasında beklenmeyen bir hata oluştu."},
+        )
+
+
+@app.get("/api/rdns/{ip}")
+async def get_reverse_dns(ip: str) -> JSONResponse:
+    """Talep üzerine (on-demand) genel IP adresi için ters DNS (PTR) sorgusu yapar."""
+    try:
+        data = await threat_intel.reverse_dns(ip)
+        if data.get("hostname"):
+            sniffer.set_hostname(data["ip"], data["hostname"], source="rdns")
+        return JSONResponse(status_code=200, content=data)
+    except ThreatIntelError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "code": exc.code, "error": exc.message},
+        )
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "code": "RDNS_ERROR", "error": "Ters DNS sorgusu sırasında beklenmeyen bir hata oluştu."},
         )
 
 

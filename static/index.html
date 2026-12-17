@@ -388,6 +388,7 @@
     .col-no { color: #7C8BA1 !important; }
     .col-time { color: #94A3B8 !important; }
     .col-info { color: #94A3B8 !important; }
+    .info-host { color: #7C8BA1; }
     .ep-sep { color: #7C8BA1; }
     .ep-port { color: #94A3B8; }
     .ip-intel-btn {
@@ -466,15 +467,30 @@
     /* Grafikler */
     .charts-grid {
       flex: 1 1 auto; min-height: 0; overflow: auto;
-      display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+      display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); grid-template-rows: 224px minmax(260px, 1fr);
       gap: 12px; padding: 12px;
     }
+    .timeline-card { grid-column: 1 / -1; }
     .card { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: #0F131B; border: 1px solid #1E293B; border-radius: 6px; }
     .card-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; border-bottom: 1px solid #1E293B; }
+    .card-head-left { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+    .card-head-right { display: inline-flex; align-items: center; gap: 6px; flex: none; }
     .card-title { font-size: 11px; font-weight: 600; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.07em; }
     .card-meta { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: #7C8BA1; }
+    .timeline-toggle.is-active {
+      color: #67E8F9;
+      border-color: rgba(34, 211, 238, 0.5);
+      background: rgba(34, 211, 238, 0.12);
+    }
     .chart-box { position: relative; flex: 1 1 auto; min-height: 220px; }
+    .timeline-box { min-height: 168px; }
     .chart-inner { position: absolute; inset: 16px; }
+    .timeline-inner { inset: 10px 14px; }
+    .timeline-empty {
+      position: absolute; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      color: #7C8BA1; font-size: 12.5px; pointer-events: none;
+    }
     .side-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
     .side-col .card { flex: 1 1 0; }
     .stat-list { list-style: none; margin: 0; padding: 6px 0; flex: 1 1 auto; min-height: 0; overflow: auto; }
@@ -640,12 +656,125 @@
     .chat-hint { flex: none; padding: 0 14px 10px; font-size: 11px; color: #7C8BA1; }
     .chat-hint kbd { padding: 0 4px; border: 1px solid #1E293B; border-radius: 3px; font-size: 11px; color: #94A3B8; }
 
-    /* ---------------- MODAL ---------------- */
-    .modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(5, 7, 10, 0.75); }
-    .modal-dialog { width: 100%; max-width: 680px; max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: #131822; border: 1px solid #1E293B; border-radius: 6px; }
-    .modal-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #1E293B; }
-    .modal-head h3 { flex: 1 1 auto; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 13px; font-weight: 500; color: #E2E8F0; letter-spacing: 0.02em; }
-    .modal-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    /* ---------------- PAKET İNCELEYİCİ & FOLLOW STREAM ÇEKMECESİ ---------------- */
+    .inspector-backdrop {
+      position: fixed; inset: 0; z-index: 105;
+      display: flex; justify-content: flex-end;
+      background: rgba(5, 7, 10, 0.72);
+    }
+    .inspector-panel {
+      width: 100%; max-width: 530px; height: 100%;
+      display: flex; flex-direction: column;
+      background: #131822; border-left: 1px solid #1E293B;
+      box-shadow: -12px 0 32px rgba(0, 0, 0, 0.55);
+      transition: max-width .15s ease;
+    }
+    .inspector-panel.is-stream-view { max-width: 680px; }
+    .inspector-head {
+      flex: none; display: flex; flex-direction: column; gap: 6px;
+      padding: 12px 16px; border-bottom: 1px solid #1E293B;
+    }
+    .inspector-head-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .inspector-head-row h3 {
+      flex: 1 1 auto; min-width: 0;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 13px; font-weight: 600; color: #E2E8F0; letter-spacing: 0.02em;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .inspector-meta {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; color: #7C8BA1; overflow-wrap: anywhere;
+    }
+    .inspector-host-chip {
+      padding: 1px 6px; border-radius: 3px;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.1);
+      color: #FCD34D; font-size: 11px;
+    }
+    .modal-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+    .inspector-section-title {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 6px;
+      font-size: 11px; font-weight: 600; color: #7C8BA1;
+      text-transform: uppercase; letter-spacing: 0.07em;
+    }
+    .inspector-section-meta {
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: 0; color: #7C8BA1;
+    }
+    .layers-list { display: flex; flex-direction: column; gap: 6px; }
+    .layer-block {
+      background: #0F131B; border: 1px solid #1E293B; border-radius: 4px; overflow: hidden;
+    }
+    .layer-summary {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; cursor: pointer; user-select: none; list-style: none;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 12px; font-weight: 500; color: #E2E8F0;
+    }
+    .layer-summary::-webkit-details-marker { display: none; }
+    .layer-summary::before {
+      content: "▸"; color: #F59E0B; margin-right: 6px; display: inline-block;
+      transition: transform .12s ease;
+    }
+    .layer-block[open] > .layer-summary { border-bottom: 1px solid #1E293B; background: rgba(24, 32, 49, 0.45); }
+    .layer-block[open] > .layer-summary::before { transform: rotate(90deg); }
+    .layer-summary-left { display: inline-flex; align-items: center; }
+    .layer-summary-count { font-size: 11px; color: #7C8BA1; }
+    .layer-kv {
+      display: grid; grid-template-columns: minmax(105px, 34%) minmax(0, 1fr);
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11.5px;
+    }
+    .layer-kv dt {
+      padding: 4px 10px; color: #7C8BA1;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.55);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .layer-kv dd {
+      padding: 4px 10px; color: #E2E8F0;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.55);
+      overflow-wrap: anywhere;
+    }
+    .layer-kv dt:last-of-type, .layer-kv dd:last-of-type { border-bottom: 0; }
+    .hex-pre {
+      max-height: 260px; overflow: auto; padding: 10px 12px;
+      background: #0B0E14; border: 1px solid #1E293B; border-radius: 4px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; line-height: 1.55; color: #E2E8F0;
+      white-space: pre;
+    }
+    .stream-note {
+      padding: 8px 10px; border-radius: 4px;
+      background: #0F131B; border: 1px solid #1E293B; border-left: 3px solid #F59E0B;
+      color: #94A3B8; font-size: 11.5px; line-height: 1.45;
+    }
+    .stream-note.is-warn { border-left-color: #EF4444; color: #FCA5A5; background: #1A1115; }
+    .stream-list { display: flex; flex-direction: column; gap: 10px; }
+    .stream-seg {
+      border-radius: 4px; border: 1px solid #1E293B; border-left: 3px solid;
+      overflow: hidden;
+    }
+    .stream-seg.stream-client {
+      border-left-color: #F59E0B; background: rgba(245, 158, 11, 0.06);
+    }
+    .stream-seg.stream-server {
+      border-left-color: #22D3EE; background: rgba(34, 211, 238, 0.06);
+    }
+    .stream-seg-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 10px; border-bottom: 1px solid rgba(30, 41, 59, 0.65);
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; font-weight: 500;
+    }
+    .stream-client .stream-seg-head { color: #FCD34D; }
+    .stream-server .stream-seg-head { color: #67E8F9; }
+    .stream-pre {
+      padding: 9px 10px; margin: 0; overflow-x: auto;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11.5px; line-height: 1.5; color: #E2E8F0;
+      white-space: pre-wrap; word-break: break-all;
+    }
     .kv-summary { padding: 10px 12px; background: #0F131B; border: 1px solid #1E293B; border-radius: 4px; }
     .kv-label, .kv dt, .payload-head { font-size: 11px; font-weight: 600; color: #7C8BA1; text-transform: uppercase; letter-spacing: 0.07em; }
     .kv-label { margin-bottom: 4px; }
@@ -663,7 +792,9 @@
       color: #E2E8F0; white-space: pre-wrap; word-break: break-all;
     }
     .payload-none { padding: 10px 12px; border: 1px dashed #1E293B; border-radius: 4px; color: #7C8BA1; font-size: 12px; }
-    .modal-foot { flex: none; display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid #1E293B; }
+    .modal-foot { flex: none; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-top: 1px solid #1E293B; }
+    .rdns-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .rdns-val { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 12px; color: #E2E8F0; overflow-wrap: anywhere; }
 
     /* ---------------- IP TEHDİT İSTİHBARATI ÇEKMECESİ ---------------- */
     .drawer-backdrop {
@@ -800,12 +931,12 @@
       <span class="divider" aria-hidden="true"></span>
 
       <input id="pcapFileInput" type="file" accept=".pcap,.pcapng" hidden />
-      <button id="uploadPcapBtn" type="button" class="btn btn-compact" title="Çevrimdışı .pcap veya .pcapng dosyası yükle">Upload PCAP</button>
-      <button id="exportPcapBtn" type="button" class="btn btn-compact" title="Mevcut oturum paketlerini .pcap olarak indir">Export PCAP</button>
+      <button id="uploadPcapBtn" type="button" class="btn btn-compact" title="Çevrimdışı .pcap veya .pcapng dosyası yükle">PCAP Yükle</button>
+      <button id="exportPcapBtn" type="button" class="btn btn-compact" title="Mevcut oturum paketlerini .pcap olarak indir">PCAP Kaydet</button>
 
       <div id="reportDropdown" class="dropdown">
         <button id="exportReportBtn" type="button" class="btn btn-compact" aria-haspopup="menu" aria-expanded="false">
-          Export Report
+          Rapor İndir
           <svg width="10" height="6" viewBox="0 0 10 6" fill="none" aria-hidden="true">
             <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
@@ -962,6 +1093,24 @@
         <!-- Sekme: Protokol Dağılımı & Grafikler -->
         <div id="panelCharts" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnCharts" tabindex="-1" hidden>
           <div class="charts-grid">
+            <div class="card timeline-card">
+              <div class="card-head">
+                <div class="card-head-left">
+                  <h2 class="card-title">Trafik Zaman Çizelgesi</h2>
+                  <span id="timelineSubtitle" class="card-meta">paket/sn</span>
+                </div>
+                <div class="card-head-right">
+                  <button id="timelineBytesToggle" type="button" class="btn btn-xs timeline-toggle" aria-pressed="false">Bayt/sn</button>
+                </div>
+              </div>
+              <div class="chart-box timeline-box">
+                <div class="chart-inner timeline-inner">
+                  <canvas id="timelineChart" role="img" aria-label="Trafik zaman çizelgesi çizgi grafiği"></canvas>
+                </div>
+                <div id="timelineEmpty" class="timeline-empty">Henüz trafik yok</div>
+              </div>
+            </div>
+
             <div class="card">
               <div class="card-head">
                 <h2 class="card-title">Protokol Dağılımı</h2>
@@ -1083,14 +1232,18 @@
   </div>
 
   <!-- ================================================================= -->
-  <!-- PAKET DETAY MODALI                                                 -->
+  <!-- PAKET İNCELEYİCİ VE KONUŞMA TAKİBİ ÇEKMECESİ                       -->
   <!-- ================================================================= -->
-  <div id="packetModal" class="modal hidden">
-    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-      <header class="modal-head">
-        <h3 id="modalTitle">Paket Detayları</h3>
-        <span id="modalProtoBadge" class="proto-badge"></span>
-        <button id="closeModalBtn" type="button" class="btn btn-icon btn-ghost" aria-label="Kapat">&times;</button>
+  <div id="packetModal" class="inspector-backdrop hidden">
+    <aside id="inspectorPanel" class="inspector-panel" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <header class="inspector-head">
+        <div class="inspector-head-row">
+          <button id="modalStreamBackBtn" type="button" class="btn btn-xs hidden">← Geri</button>
+          <h3 id="modalTitle">Paket İnceleyici</h3>
+          <span id="modalProtoBadge" class="proto-badge"></span>
+          <button id="closeModalBtn" type="button" class="btn btn-icon btn-ghost" aria-label="Kapat">&times;</button>
+        </div>
+        <div id="modalMetaLine" class="inspector-meta"></div>
       </header>
 
       <div id="modalBody" class="modal-body">
@@ -1098,10 +1251,11 @@
       </div>
 
       <footer class="modal-foot">
-        <button id="modalCloseFooterBtn" type="button" class="btn">Kapat</button>
+        <button id="modalFollowStreamBtn" type="button" class="btn" disabled>Konuşmayı Takip Et (Follow Stream)</button>
         <button id="modalExplainBtn" type="button" class="btn btn-primary">Bu Paketi AI ile Yorumla</button>
+        <button id="modalCloseFooterBtn" type="button" class="btn">Kapat</button>
       </footer>
-    </div>
+    </aside>
   </div>
 
   <script src="/static/app.js"></script>
