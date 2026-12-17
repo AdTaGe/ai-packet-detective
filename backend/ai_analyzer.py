@@ -20,6 +20,9 @@ import logging
 import os
 import random
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -54,7 +57,14 @@ MAX_RETRIES_PER_MODEL = 3
 REQUEST_TIMEOUT_MS = 30_000  # SDK varsayılanında zaman aşımı yok; yoğunlukta istek sonsuza kadar asılı kalabilir
 TOTAL_BUDGET_SECONDS = 90  # Tüm deneme/yedek zinciri için üst sınır; kullanıcı dakikalarca beklemesin
 
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_MODEL = "llama3.2"
+OLLAMA_TIMEOUT_SECONDS = 120.0
+OLLAMA_PROBE_TIMEOUT_SECONDS = 1.0
+OLLAMA_PROBE_CACHE_SECONDS = 15.0
+
 AIMode = Literal["soc", "egitim"]
+AIProvider = Literal["gemini", "ollama"]
 
 # Eğitim modu: Öğretici açıklamalar, port/protokol ve bayrak tanımları içerir
 SYSTEM_INSTRUCTION_EGITIM = (
@@ -94,6 +104,7 @@ class AIAnalyzer:
     def __init__(self) -> None:
         self._client: Any = None
         self._cached_key: str | None = None
+        self._ollama_probe_cache: tuple[float, str, bool] | None = None
 
     @staticmethod
     def _get_api_key() -> str:
@@ -103,9 +114,57 @@ class AIAnalyzer:
             return ""
         return key
 
+    @staticmethod
+    def get_ollama_config() -> tuple[str, str]:
+        """
+        Ollama taban adresini ve model adını YALNIZCA ortam değişkenlerinden okur
+        (istemci isteğinden asla alınmaz -> SSRF koruması).
+        """
+        raw_url = (os.getenv("OLLAMA_URL") or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raw_url = DEFAULT_OLLAMA_URL
+        model = (os.getenv("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+        return raw_url, model
+
     def is_configured(self) -> bool:
-        """Geçerli bir API anahtarı ve SDK mevcutsa True döner."""
+        """Geçerli bir Gemini API anahtarı ve SDK mevcutsa True döner."""
         return GENAI_AVAILABLE and bool(self._get_api_key())
+
+    def _probe_ollama_sync(self) -> bool:
+        """Ollama sunucusunun erişilebilir olup olmadığını 1 sn zaman aşımı ile kontrol eder."""
+        base_url, _ = self.get_ollama_config()
+        now = time.monotonic()
+        cached = self._ollama_probe_cache
+        if cached is not None and cached[1] == base_url and (now - cached[0]) < OLLAMA_PROBE_CACHE_SECONDS:
+            return cached[2]
+
+        reachable = False
+        req = urllib.request.Request(f"{base_url}/api/tags", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=OLLAMA_PROBE_TIMEOUT_SECONDS) as resp:
+                reachable = 200 <= resp.status < 300
+        except Exception:
+            reachable = False
+
+        self._ollama_probe_cache = (now, base_url, reachable)
+        return reachable
+
+    async def get_providers_info(self, probe_ollama: bool = True) -> dict[str, Any]:
+        """Arayüze Gemini ve Ollama sağlayıcı durumunu (model adları dahil) döner."""
+        _, ollama_model = self.get_ollama_config()
+        ollama_available = await asyncio.to_thread(self._probe_ollama_sync) if probe_ollama else None
+        return {
+            "gemini": {
+                "configured": self.is_configured(),
+                "primary_model": MODEL_CANDIDATES[0],
+                "fallback_model": MODEL_CANDIDATES[1],
+            },
+            "ollama": {
+                "model": ollama_model,
+                "available": ollama_available,
+            },
+        }
 
     def _get_client(self) -> tuple[Any | None, dict[str, Any] | None]:
         """
@@ -331,6 +390,7 @@ class AIAnalyzer:
                         }
                     return {
                         "ok": True,
+                        "provider": "gemini",
                         "model": model_name,
                         "answer": answer_text,
                     }
@@ -373,15 +433,133 @@ class AIAnalyzer:
 
         return {
             "ok": False,
+            "provider": "gemini",
             "code": "AI_ERROR",
             "error": "Yapay zeka yanıtı alınamadı. Lütfen kısa bir süre sonra tekrar deneyin.",
         }
+
+    def _call_ollama_sync(self, prompt: str, mode: AIMode = "soc") -> dict[str, Any]:
+        """
+        Yerel Ollama sunucusuna (`POST {OLLAMA_URL}/api/chat`, `stream: false`) istek atar.
+        Gemini ile aynı SOC / Eğitim sistem talimatlarını ve istemlerini kullanır.
+        """
+        base_url, model_name = self.get_ollama_config()
+        system_instruction = SYSTEM_INSTRUCTION_EGITIM if mode == "egitim" else SYSTEM_INSTRUCTION_SOC
+        payload = {
+            "model": model_name,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ],
+            "options": {
+                "temperature": 0.35 if mode == "egitim" else 0.2,
+            },
+        }
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/api/chat",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+
+        hint = f"Ollama'yı başlatın (`ollama serve`) ve modeli indirin (`ollama pull {model_name}`)."
+        try:
+            with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT_SECONDS) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            logger.warning("Ollama HTTP hatası (status=%s, model=%s): %s", exc.code, model_name, err_body)
+            if exc.code == 404 or "not found" in err_body.lower():
+                return {
+                    "ok": False,
+                    "provider": "ollama",
+                    "code": "OLLAMA_UNAVAILABLE",
+                    "error": (
+                        f"Ollama modeli ('{model_name}') bulunamadı veya Ollama servisi hazır değil. {hint}"
+                    ),
+                }
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "code": "OLLAMA_UNAVAILABLE",
+                "error": f"Yerel Ollama servisinden yanıt alınamadı (HTTP {exc.code}). {hint}",
+            }
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            logger.warning("Ollama bağlantı/zaman aşımı hatası (url=%s): %s", base_url, type(exc).__name__)
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "code": "OLLAMA_UNAVAILABLE",
+                "error": f"Yerel Ollama servisine ulaşılamadı ({base_url}). {hint}",
+            }
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            logger.warning("Ollama yanıtı geçerli JSON değil")
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "code": "OLLAMA_UNAVAILABLE",
+                "error": f"Ollama servisinden beklenmeyen bir yanıt alındı. {hint}",
+            }
+
+        if isinstance(data, dict) and data.get("error"):
+            logger.warning("Ollama hata alanı döndü: %s", str(data.get("error"))[:200])
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "code": "OLLAMA_UNAVAILABLE",
+                "error": f"Ollama modeli ('{model_name}') çalıştırılamadı. {hint}",
+            }
+
+        message = data.get("message") if isinstance(data, dict) else None
+        answer_text = str(message.get("content") or "").strip() if isinstance(message, dict) else ""
+        if not answer_text:
+            return {
+                "ok": False,
+                "provider": "ollama",
+                "code": "EMPTY_RESPONSE",
+                "error": "Yerel Ollama modeli boş bir yanıt döndürdü. Lütfen tekrar deneyin.",
+            }
+
+        resolved_model = str(data.get("model") or model_name) if isinstance(data, dict) else model_name
+        return {
+            "ok": True,
+            "provider": "ollama",
+            "model": resolved_model,
+            "answer": answer_text,
+        }
+
+    def _call_provider_sync(
+        self,
+        prompt: str,
+        mode: AIMode = "soc",
+        provider: AIProvider = "gemini",
+    ) -> dict[str, Any]:
+        """Seçili sağlayıcıya (Gemini veya Ollama) senkron çağrıyı yönlendirir."""
+        if provider == "ollama":
+            return self._call_ollama_sync(prompt, mode)
+        result = self._call_gemini_sync(prompt, mode)
+        if "provider" not in result:
+            result["provider"] = "gemini"
+        return result
 
     async def explain_packet(
         self,
         packet: dict[str, Any],
         alert: dict[str, Any] | None = None,
         mode: AIMode = "soc",
+        provider: AIProvider = "gemini",
     ) -> dict[str, Any]:
         """
         Tekil bir ağ paketini (ve varsa tetiklediği güvenlik uyarısını)
@@ -430,7 +608,7 @@ class AIAnalyzer:
                     + SOC_PROMPT_TAIL
                 )
 
-        return await asyncio.to_thread(self._call_gemini_sync, prompt, mode)
+        return await asyncio.to_thread(self._call_provider_sync, prompt, mode, provider)
 
     async def chat(
         self,
@@ -438,6 +616,7 @@ class AIAnalyzer:
         traffic_summary: dict[str, Any],
         history: list[dict[str, str]] | None = None,
         mode: AIMode = "soc",
+        provider: AIProvider = "gemini",
     ) -> dict[str, Any]:
         """
         Kullanıcının doğal dildeki sorusunu, hafızadaki son 500 paketin istatistiksel
@@ -486,4 +665,4 @@ class AIAnalyzer:
             f"{closing_instruction}"
         )
 
-        return await asyncio.to_thread(self._call_gemini_sync, prompt, mode)
+        return await asyncio.to_thread(self._call_provider_sync, prompt, mode, provider)

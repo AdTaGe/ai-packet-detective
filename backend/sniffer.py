@@ -16,16 +16,21 @@ Mimari Notu:
     asenkron (asyncio) olay döngüsünü kilitlememek için sniffer ayrı bir daemon
     thread içinde çalışır ve `threading.Event` + `stop_filter` + kısa `timeout`
     kombinasyonu ile anında durdurulabilir.
+
+    Canlı yakalama ile çevrimdışı PCAP analizi (`ingest_offline`) aynı işleme yolunu
+    (`_record_packet`: ayrıştırma + tamponlar + sayaçlar + IDS) paylaşır; böylece
+    grafikler, IDS uyarıları ve AI bağlamı iki kaynakta da birebir aynı çalışır.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import threading
 from collections import Counter, deque
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import psutil
 
@@ -111,6 +116,12 @@ class PacketSniffer:
         "Bluetooth",
     )
 
+    # Oturum boyunca IP başına paket sayacı (rapor için). Bellek sınırı aşılırsa en az
+    # konuşan IP'ler budanır; böylece tarama trafiğinde bile RAM sabit kalır.
+    MAX_TRACKED_TALKERS = 20_000
+    # Rapor için oturumdaki tüm uyarıların hafif kopyası (üst sınır güvenlik ağıdır)
+    MAX_ALERT_LOG = 10_000
+
     def __init__(
         self,
         max_packets: int = 500,
@@ -120,7 +131,10 @@ class PacketSniffer:
         # Bellek Yönetimi (Ring Buffer):
         # deque(maxlen=500) dolduğunda en eski paketi otomatik siler, böylece RAM sabit kalır.
         self._packets: deque[dict[str, Any]] = deque(maxlen=max_packets)
+        # PCAP dışa aktarımı için ham Scapy paketleri (ayrıştırılmış sözlüklerle birlikte temizlenir)
+        self._raw_packets: deque[Any] = deque(maxlen=max_packets)
         self._alerts: deque[dict[str, Any]] = deque(maxlen=max_alerts)
+        self._alert_log: deque[dict[str, Any]] = deque(maxlen=self.MAX_ALERT_LOG)
         self._dns_queries: deque[dict[str, str]] = deque(maxlen=50)
 
         self._lock = threading.Lock()
@@ -137,6 +151,15 @@ class PacketSniffer:
 
         self._packet_counter: int = 0
         self._protocol_counts: Counter[str] = Counter()
+        self._talker_counts: Counter[str] = Counter()
+        self._alert_total: int = 0
+
+        # Veri kaynağı: None (boş oturum) | "live" (canlı yakalama) | "pcap" (çevrimdışı dosya)
+        self._source_kind: str | None = None
+        # Oturum başlangıç zamanı (SQLite oturum geçmişi için)
+        self._session_started_at: str | None = None
+        # PCAP dosyası işlenirken canlı yakalama / ikinci yükleme başlatılmasın
+        self._offline_busy: bool = False
 
     def set_event_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         """Sniffer thread'inden FastAPI/WebSocket katmanına olay iletecek geri çağrıyı atar."""
@@ -153,6 +176,14 @@ class PacketSniffer:
     @property
     def active_interface_label(self) -> str | None:
         return self._interface_label
+
+    @property
+    def source_kind(self) -> str | None:
+        return self._source_kind
+
+    @property
+    def is_ingesting(self) -> bool:
+        return self._offline_busy
 
     @staticmethod
     def _normalize_iface_text(text: str) -> str:
@@ -417,6 +448,11 @@ class PacketSniffer:
 
         prev_thread: threading.Thread | None = None
         with self._lock:
+            if self._offline_busy:
+                raise SnifferStartError(
+                    "Bir PCAP dosyası şu anda analiz ediliyor. Lütfen işlem bitince tekrar deneyin.",
+                    status_code=409,
+                )
             if self._is_running:
                 return {
                     "is_running": True,
@@ -441,7 +477,17 @@ class PacketSniffer:
         # Hata varsa thread açmadan önce anında yakala ve kullanıcıya net Türkçe mesaj dön
         self._preflight_check(interface)
 
+        # Önceki oturum bir PCAP dosyasıysa canlı trafikle karışmaması için temiz sayfa aç
+        if self._source_kind == "pcap":
+            self.clear()
+            self._emit_event({"type": "cleared"})
+
         with self._lock:
+            if self._offline_busy:
+                raise SnifferStartError(
+                    "Bir PCAP dosyası şu anda analiz ediliyor. Lütfen işlem bitince tekrar deneyin.",
+                    status_code=409,
+                )
             if self._is_running:
                 return {
                     "is_running": True,
@@ -455,6 +501,8 @@ class PacketSniffer:
             self._stop_event = session_stop_event
             self._interface = interface
             self._interface_label = interface_label or interface
+            self._source_kind = "live"
+            self._session_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self._last_error = None
             self._is_running = True
 
@@ -507,6 +555,7 @@ class PacketSniffer:
 
         return {
             "is_running": False,
+            "was_running": was_running,
             "interface": iface_snapshot,
             "message": "Paket yakalama durduruldu." if was_running else "Paket yakalama zaten durdurulmuş.",
         }
@@ -515,10 +564,19 @@ class PacketSniffer:
         """Hafızadaki paket tamponunu, uyarıları, istatistikleri ve IDS durumunu sıfırlar."""
         with self._lock:
             self._packets.clear()
+            self._raw_packets.clear()
             self._alerts.clear()
+            self._alert_log.clear()
             self._dns_queries.clear()
             self._packet_counter = 0
             self._protocol_counts.clear()
+            self._talker_counts.clear()
+            self._alert_total = 0
+            self._session_started_at = None
+            # PCAP oturumu temizlendiyse dosya adı etiketi de anlamını yitirir
+            if self._source_kind == "pcap":
+                self._source_kind = None
+                self._interface_label = None
         self._detector.reset()
 
     def _sniff_loop(self, iface: str, stop_event: threading.Event) -> None:
@@ -566,18 +624,59 @@ class PacketSniffer:
                     self._thread = None
 
     def _handle_packet(self, raw_packet: Any, stop_event: threading.Event | None = None) -> None:
-        """Scapy'nin her yeni paket için çağırdığı işleyici."""
+        """Scapy'nin her yeni canlı paket için çağırdığı işleyici."""
         active_stop = stop_event if stop_event is not None else self._stop_event
         if active_stop.is_set():
             return
 
-        parsed = self._parse_packet(raw_packet)
-        if parsed is None or active_stop.is_set():
+        result = self._record_packet(raw_packet, cancel_check=active_stop.is_set)
+        if result is None:
             return
+        parsed, triggered_alerts = result
+
+        # WebSocket istemcilerine paketi ve güncel sayıları gönder
+        self._emit_event({"type": "packet", "packet": parsed, "stats": self._stats_snapshot()})
+
+        # Anomali varsa her uyarıyı ayrı gerçek zamanlı olay olarak yayınla
+        for alert in triggered_alerts:
+            self._emit_event({"type": "alert", "alert": alert})
+
+    def _record_packet(
+        self,
+        raw_packet: Any,
+        capture_time: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        """
+        Canlı ve çevrimdışı (PCAP) trafiğin ORTAK işleme yolu: paketi ayrıştırır, halka
+        tamponlara ve oturum sayaçlarına yazar, ardından IDS motorundan geçirir.
+        Olay yayını (WebSocket) çağıran tarafa bırakılır.
+
+        Args:
+            capture_time: PCAP paketinin kendi yakalanma zamanı (epoch sn). Canlıda None.
+            cancel_check: True dönerse (ör. Durdur'a basıldı) paket kaydedilmez.
+
+        Returns:
+            (ayrıştırılmış_paket, tetiklenen_uyarılar) veya paket işlenemediyse None.
+        """
+        parsed = self._parse_packet(raw_packet, capture_time)
+        if parsed is None or (cancel_check is not None and cancel_check()):
+            return None
+
+        # Kural tabanlı anomali tespit motorundan geçir (PCAP'te paket zamanıyla)
+        triggered_alerts = self._detector.analyze(parsed, timestamp=capture_time)
+        if cancel_check is not None and cancel_check():
+            return None
+
+        if triggered_alerts:
+            parsed["has_alert"] = True
+            parsed["alert_ids"] = [a["id"] for a in triggered_alerts if a.get("id") is not None]
 
         with self._lock:
             self._packets.append(parsed)
+            self._raw_packets.append(raw_packet)
             self._protocol_counts[parsed["protocol"]] += 1
+            self._count_talkers(parsed)
             if parsed.get("dns_query"):
                 self._dns_queries.append(
                     {
@@ -586,33 +685,106 @@ class PacketSniffer:
                         "src_ip": parsed["src_ip"],
                     }
                 )
-            total_packets = self._packet_counter
-            protocol_counts_snapshot = dict(self._protocol_counts)
-
-        # Kural tabanlı anomali tespit motorundan geçir
-        triggered_alerts = self._detector.analyze(parsed)
-        if triggered_alerts:
-            with self._lock:
+            if triggered_alerts:
                 for alert in triggered_alerts:
                     self._alerts.append(alert)
+                    self._alert_log.append(self._compact_alert(alert))
+                self._alert_total += len(triggered_alerts)
 
-        # WebSocket istemcilerine paketi ve güncel sayıları gönder
-        self._emit_event(
-            {
-                "type": "packet",
-                "packet": parsed,
-                "stats": {
-                    "total_packets": total_packets,
-                    "protocol_counts": protocol_counts_snapshot,
-                    "alert_count": len(self._alerts),
-                    "last_dns": self._dns_queries[-1]["query"] if self._dns_queries else "-",
-                },
+        return parsed, triggered_alerts
+
+    def _count_talkers(self, parsed: dict[str, Any]) -> None:
+        """Oturum genelinde IP başına paket sayısını günceller (kilit çağıran tarafta tutulur)."""
+        for ip in (parsed.get("src_ip"), parsed.get("dst_ip")):
+            if ip and ip != "-":
+                self._talker_counts[ip] += 1
+        if len(self._talker_counts) > self.MAX_TRACKED_TALKERS:
+            keep = self._talker_counts.most_common(self.MAX_TRACKED_TALKERS // 2)
+            self._talker_counts = Counter(dict(keep))
+
+    @staticmethod
+    def _compact_alert(alert: dict[str, Any]) -> dict[str, Any]:
+        """Rapor için uyarının paket kopyası olmadan hafif sürümü."""
+        return {
+            key: alert.get(key)
+            for key in ("id", "timestamp", "rule_id", "severity", "title", "description", "src_ip", "dst_ip", "protocol")
+        }
+
+    def _stats_snapshot(self) -> dict[str, Any]:
+        """WebSocket olayları için güncel sayaç özeti."""
+        with self._lock:
+            return {
+                "total_packets": self._packet_counter,
+                "protocol_counts": dict(self._protocol_counts),
+                "alert_count": self._alert_total,
+                "last_dns": self._dns_queries[-1]["query"] if self._dns_queries else "-",
             }
-        )
 
-        # Anomali varsa her uyarıyı ayrı gerçek zamanlı olay olarak yayınla
-        for alert in triggered_alerts:
-            self._emit_event({"type": "alert", "alert": alert})
+    @staticmethod
+    def _packet_capture_time(raw_packet: Any, fallback: float | None) -> float | None:
+        """PCAP paketinin yakalanma zamanını (pkt.time) güvenle okur; geçersizse öncekini kullanır."""
+        try:
+            value = float(raw_packet.time)
+        except (AttributeError, TypeError, ValueError):
+            return fallback
+        if not math.isfinite(value) or value <= 0:
+            return fallback
+        return value
+
+    def ingest_offline(self, packets: Iterable[Any], source_label: str) -> dict[str, Any]:
+        """
+        Çevrimdışı bir yakalama dosyasındaki paketleri canlı trafikle BİREBİR aynı yoldan
+        (`_record_packet`) geçirir. Mevcut oturum önce temizlenir; halka tampon yalnızca son
+        500 paketi tutsa da protokol sayaçları, en çok konuşanlar ve uyarılar dosyanın
+        TAMAMINI yansıtır. IDS zaman pencereleri paketlerin kendi zaman damgasıyla işler.
+
+        Raises:
+            SnifferStartError(409): Canlı yakalama aktifse veya başka bir dosya işleniyorsa.
+        """
+        with self._lock:
+            if self._is_running:
+                raise SnifferStartError(
+                    "Canlı paket yakalama aktifken PCAP dosyası yüklenemez. Lütfen önce yakalamayı durdurun.",
+                    status_code=409,
+                )
+            if self._offline_busy:
+                raise SnifferStartError(
+                    "Başka bir PCAP dosyası şu anda işleniyor. Lütfen bitmesini bekleyin.",
+                    status_code=409,
+                )
+            self._offline_busy = True
+
+        try:
+            self.clear()
+            label = f"PCAP: {source_label}"
+            with self._lock:
+                self._source_kind = "pcap"
+                self._session_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self._interface = None
+                self._interface_label = label
+
+            packets_total = 0
+            packets_parsed = 0
+            alert_count = 0
+            last_time: float | None = None
+            for raw_packet in packets:
+                packets_total += 1
+                last_time = self._packet_capture_time(raw_packet, last_time)
+                result = self._record_packet(raw_packet, capture_time=last_time)
+                if result is None:
+                    continue
+                packets_parsed += 1
+                alert_count += len(result[1])
+
+            return {
+                "packets_total": packets_total,
+                "packets_parsed": packets_parsed,
+                "alerts": alert_count,
+                "source_label": label,
+            }
+        finally:
+            with self._lock:
+                self._offline_busy = False
 
     def _emit_event(self, payload: dict[str, Any]) -> None:
         """Kayıtlı geri çağrıyı (FastAPI event loop köprüsü) güvenle tetikler."""
@@ -648,14 +820,23 @@ class PacketSniffer:
         cleaned = "".join(ch if (ch.isprintable() or ch in ("\n", "\t")) else "." for ch in decoded)
         return cleaned.strip()[:max_len]
 
-    def _parse_packet(self, pkt: Any) -> dict[str, Any] | None:
-        """Ham Scapy paketini JSON uyumlu, zenginleştirilmiş sözlüğe ayrıştırır."""
+    def _parse_packet(self, pkt: Any, capture_time: float | None = None) -> dict[str, Any] | None:
+        """
+        Ham Scapy paketini JSON uyumlu, zenginleştirilmiş sözlüğe ayrıştırır.
+        `capture_time` verilirse (PCAP) görünen zaman damgası paketin kendi yakalanma zamanıdır.
+        """
         try:
             with self._lock:
                 self._packet_counter += 1
                 pkt_id = self._packet_counter
 
-            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            packet_dt = datetime.now()
+            if capture_time is not None:
+                try:
+                    packet_dt = datetime.fromtimestamp(capture_time)
+                except (OverflowError, OSError, ValueError):
+                    pass
+            timestamp = packet_dt.strftime("%H:%M:%S.%f")[:-3]
             length = len(pkt)
 
             src_mac = pkt[Ether].src if pkt.haslayer(Ether) else ""
@@ -671,6 +852,9 @@ class PacketSniffer:
             payload_preview = ""
             arp_op: int | None = None
             dns_query = ""
+            dns_qr: int | None = None
+            icmp_type: int | None = None
+            icmp_code: int | None = None
             ttl: int | None = None
 
             # --- Katman 2: ARP Paketi (IP <-> MAC eşleme protokolü) ---
@@ -736,6 +920,7 @@ class PacketSniffer:
                     if pkt.haslayer(DNS) or src_port == 53 or dst_port == 53:
                         protocol = "DNS"
                         dns_query, info = self._parse_dns_info(pkt, src_port, dst_port)
+                        dns_qr = self._dns_qr_flag(pkt)
                     elif is_http_payload or src_port == 80 or dst_port == 80 or src_port == 8080 or dst_port == 8080:
                         protocol = "HTTP"
                         payload_preview = self._extract_safe_payload(raw_bytes)
@@ -761,6 +946,7 @@ class PacketSniffer:
                     if pkt.haslayer(DNS) or src_port == 53 or dst_port == 53:
                         protocol = "DNS"
                         dns_query, info = self._parse_dns_info(pkt, src_port, dst_port)
+                        dns_qr = self._dns_qr_flag(pkt)
                     elif src_port == 443 or dst_port == 443:
                         # QUIC (HTTP/3) trafiği UDP 443 üzerinden akar
                         protocol = "HTTPS"
@@ -788,8 +974,23 @@ class PacketSniffer:
                 "dst_mac": dst_mac,
                 "arp_op": arp_op,
                 "dns_query": dns_query,
+                "dns_qr": dns_qr,  # 0: sorgu, 1: yanıt, None: DNS değil / ayrıştırılamadı
+                "icmp_type": icmp_type,  # 8: Echo Request, 0: Echo Reply, None: ICMP değil
+                "icmp_code": icmp_code,
                 "ttl": ttl,
+                "has_alert": False,
+                "alert_ids": [],
             }
+        except Exception:
+            return None
+
+    @staticmethod
+    def _dns_qr_flag(pkt: Any) -> int | None:
+        """DNS başlığındaki QR bitini okur (0 = sorgu, 1 = yanıt)."""
+        if not pkt.haslayer(DNS):
+            return None
+        try:
+            return int(pkt[DNS].qr)
         except Exception:
             return None
 
@@ -831,21 +1032,48 @@ class PacketSniffer:
             return qname, f"DNS Yanıtı: {qname} -> {', '.join(answers)}"
         return qname, f"DNS Yanıtı: {qname or '(boş)'}"
 
-    def get_snapshot(self) -> dict[str, Any]:
-        """Yeni bağlanan bir WebSocket istemcisi için güncel tampon ve istatistik anlık görüntüsü."""
+    def get_snapshot(self, packet_limit: int = 500, alert_limit: int = 200) -> dict[str, Any]:
+        """Yeni bağlanan bir WebSocket istemcisi veya PCAP yüklemesi için güncel tampon ve istatistik anlık görüntüsü."""
         with self._lock:
             return {
                 "is_running": self._is_running,
                 "interface": self._interface,
                 "interface_label": self._interface_label,
-                "packets": list(self._packets)[-200:],
-                "alerts": list(self._alerts)[-50:],
+                "source_kind": self._source_kind,
+                "packets": list(self._packets)[-packet_limit:],
+                "alerts": list(self._alerts)[-alert_limit:],
                 "stats": {
                     "total_packets": self._packet_counter,
                     "protocol_counts": dict(self._protocol_counts),
-                    "alert_count": len(self._alerts),
+                    "alert_count": self._alert_total,
                     "last_dns": self._dns_queries[-1]["query"] if self._dns_queries else "-",
+                    "top_talkers": self._talker_counts.most_common(10),
                 },
+            }
+
+    def get_packets(self) -> list[dict[str, Any]]:
+        """Sunucu taraflı filtreleme (`/api/packets`) için tampondaki paketlerin kopyasını döner."""
+        with self._lock:
+            return list(self._packets)
+
+    def get_raw_packets(self) -> list[Any]:
+        """PCAP dışa aktarımı için tampondaki ham Scapy paketlerinin kopyasını döner."""
+        with self._lock:
+            return list(self._raw_packets)
+
+    def get_report_data(self) -> dict[str, Any]:
+        """Oturum raporu için kaynak, sayaçlar, en çok konuşanlar ve TÜM uyarılar."""
+        with self._lock:
+            return {
+                "source_kind": self._source_kind,
+                "source_label": self._interface_label or self._interface,
+                "started_at": self._session_started_at,
+                "is_running": self._is_running,
+                "total_packets": self._packet_counter,
+                "protocol_counts": dict(self._protocol_counts),
+                "top_talkers": self._talker_counts.most_common(10),
+                "alerts": list(self._alert_log),
+                "alert_total": self._alert_total,
             }
 
     def get_traffic_summary(self) -> dict[str, Any]:
@@ -861,7 +1089,9 @@ class PacketSniffer:
             dns_list = list(self._dns_queries)
             total_captured = self._packet_counter
             total_protocol_counts = dict(self._protocol_counts)
+            total_alerts = self._alert_total
             is_running = self._is_running
+            source_kind = self._source_kind
             iface_label = self._interface_label or self._interface or "Seçilmedi"
 
         src_counter: Counter[str] = Counter()
@@ -927,6 +1157,11 @@ class PacketSniffer:
 
         return {
             "sniffer_status": "Aktif (Dinliyor)" if is_running else "Durduruldu",
+            "capture_source": (
+                "Çevrimdışı PCAP dosyası (zaman damgaları dosyadaki yakalama zamanıdır)"
+                if source_kind == "pcap"
+                else "Canlı ağ yakalama"
+            ),
             "active_interface": iface_label,
             "total_captured_packets": total_captured,
             "buffered_packet_count": len(packets),
@@ -938,7 +1173,7 @@ class PacketSniffer:
             "top_conversations": [{"flow": flow, "packets": cnt} for flow, cnt in pair_counter.most_common(10)],
             "top_destination_ports": [{"port": port, "packets": cnt} for port, cnt in port_counter.most_common(10)],
             "recent_dns_queries": unique_dns,
-            "total_alerts": len(alerts),
+            "total_alerts": total_alerts,
             "recent_alerts": recent_alerts_compact,
             "latest_15_packets": recent_packets_sample,
         }

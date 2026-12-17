@@ -21,21 +21,29 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
 
 ## Features
 
-- **Live capture:** Scapy sniffer in a background thread with instant, non-blocking stop/start; virtual Windows sub-drivers (WFP, QoS, WAN Miniport, Teredo, Bluetooth, etc.) are filtered from the adapter list.
-- **Protocol decoding:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines and a safe 200-character plaintext payload preview.
-- **Rule-based IDS** with per-rule cooldowns to avoid alert spam:
+- **Live capture & offline PCAP forensics:** Scapy sniffer in a background thread with instant, non-blocking stop/start; virtual Windows sub-drivers (WFP, QoS, WAN Miniport, Teredo, Bluetooth, etc.) are filtered from the adapter list. You can also upload `.pcap` / `.pcapng` captures (up to 50 MB) for offline analysis through the exact same parser and IDS pipeline, and export the active session back to `.pcap`.
+- **Protocol decoding:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines, ICMP types and a safe 200-character plaintext payload preview.
+- **Rule-based IDS** with per-rule cooldowns and capture-time sliding windows (so offline PCAPs are judged by their recorded timestamps):
   | Rule | Trigger | Severity |
   |---|---|---|
   | Cleartext credentials | `password`, `user`, `login`, `token`, `auth` in HTTP (port 80) payloads | High |
   | SYN port scan | One source hits more than 15 distinct ports with SYN within 5 s | Critical |
   | ARP spoofing | The same IP is announced from different MAC addresses | Critical |
   | Risky ports | Telnet (23), FTP (21), common reverse-shell/IRC ports (4444, 1337, 6667) | Medium |
-- **AI SOC analyst (Gemini):**
+  | ICMP sweep / flood | One source sends ICMP echo requests to > 10 distinct hosts in 10 s (sweep) or > 50 echo requests to one host in 5 s (flood); echo replies ignored | High |
+  | DNS tunneling indicator | DNS query with any label > 40 chars, full qname > 100 chars, or longest label (>= 20 chars) Shannon entropy > 4.0 bits/char (reverse `.in-addr.arpa` / `.ip6.arpa` lookups skipped) | Medium |
+- **IP threat intel & GeoIP drawer:** click any external IP in the traffic feed or IDS alerts to inspect country/flag, city/region, ISP, ASN/org and optional AbuseIPDB reputation score in a right-side drawer (results cached in memory for 1 hour). Private, loopback, link-local, multicast, reserved and documentation IPs never leave your machine. GeoIP lookups send the clicked IP to `ip-api.com` over plain HTTP and only happen on click.
+- **Session report export:** download the current session (source, packet counts, protocol breakdown, top 10 talkers, all IDS alerts and the latest AI analysis) as JSON, CSV or Markdown from the top bar.
+- **AI SOC analyst (Gemini or local Ollama):**
   - *SOC Expert* mode: at most four terse bullets (communication summary, dominant activity, anomaly and risk verdict, optional action).
   - *Education* mode: detailed, teaching-oriented explanations of ports, flags and protocols.
   - One-click "explain this packet / alert", quick prompts and free-form chat grounded in a statistical summary of the last 500 packets.
+  - Switch between **Gemini** (cloud: `gemini-2.5-pro` → `gemini-2.5-flash` with retry/fallback) and **Ollama** (local LLM, no data leaves your machine) directly from the AI panel header.
 - **Resilient AI calls:** `gemini-2.5-pro` first, automatic fallback to `gemini-2.5-flash` on 503/429 (then `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite` as a last-resort safety net for keys without 2.5 access), exponential backoff (3 attempts per model), 30 s request timeout, and a clean "service busy" message instead of raw API errors. The send button is locked while a request is in flight.
-- **NOC cockpit UI:** a single 100vh screen with KPI cards, tabbed views (live feed, IDS alerts with unread badge, protocol charts and top talkers), protocol filters, search, auto-scroll and a packet detail modal. Built with vanilla JS, Tailwind (CDN) and Chart.js, with no build step.
+- **NOC cockpit UI:** a single 100vh screen with KPI cards, tabbed views (live feed, IDS alerts with unread badge, protocol charts and top talkers, and read-only session history), protocol chips + structured packet query bar, auto-scroll and a packet detail modal. Built with vanilla JS, Tailwind (CDN) and Chart.js, with no build step.
+- **Structured packet query bar:** filter live WebSocket packets, loaded PCAP sessions, or the server buffer (`GET /api/packets`) with `proto:`, `ip:` (including CIDR), `port:`, `alert:` and free-text terms combined with AND logic.
+- **SQLite session history:** automatically persists session summaries (source, counts, protocol breakdown, top talkers, up to 200 alerts and the latest AI summary) to local `data/history.db` on live capture stop (>0 packets) and PCAP upload, plus manual save and a read-only **Geçmiş** tab.
+- **Optional webhook alerting:** forward High and Critical live IDS alerts to Discord, Slack or any generic JSON webhook with built-in rate limiting and non-blocking delivery.
 - **Safe by default:** the API and WebSocket reject foreign `Host`/`Origin` headers, so other websites open in your browser cannot read your packets (CSRF / DNS rebinding protection); HTML-escaped rendering of packet data and AI Markdown (XSS-safe), bounded ring buffers (500 packets, 200 alerts) and the server binds to `127.0.0.1`.
 
 ## Architecture
@@ -58,26 +66,41 @@ flowchart LR
 
 | Path | Role |
 |---|---|
-| `backend/main.py` | FastAPI app: REST endpoints, WebSocket broadcaster, thread to asyncio bridge |
-| `backend/sniffer.py` | Interface discovery, Scapy capture thread, packet parsing, traffic summary |
-| `backend/anomaly_detector.py` | Rule-based IDS engine with sliding windows and cooldowns |
-| `backend/ai_analyzer.py` | Gemini client, SOC/Education prompts, retry, fallback and timeout logic |
+| `backend/main.py` | FastAPI app: REST endpoints, packet filtering, session history API, report export, WebSocket broadcaster, webhook hook |
+| `backend/sniffer.py` | Interface discovery, Scapy capture thread, shared live/offline packet parser (`has_alert`/`alert_ids`), traffic summary |
+| `backend/filters.py` | Pure packet query parser (`parse_query`, `matches`) supporting `proto:`, `ip:` (CIDR), `port:`, `alert:` and free text |
+| `backend/database.py` | Local SQLite session history store (`data/history.db`) with parameterized queries and thread lock |
+| `backend/notifier.py` | Optional rate-limited Discord/Slack/generic JSON webhook notifier for High/Critical live alerts |
+| `backend/pcap_handler.py` | Offline `.pcap`/`.pcapng` validation, streaming ingestion and `.pcap` export |
+| `backend/threat_intel.py` | On-demand GeoIP (`ip-api.com`, plain HTTP) and optional AbuseIPDB lookup with 1 h TTL cache |
+| `backend/anomaly_detector.py` | Rule-based IDS engine (6 rules) with wall-clock / capture-time sliding windows and cooldowns |
+| `backend/ai_analyzer.py` | Gemini client (retry/fallback) and local Ollama client with shared SOC/Education prompts |
 | `static/` | Single-page cockpit (`index.html`, `app.js`, `style.css`, `logo.png`) |
-| `tests/` | End-to-end endpoint test and offline AI fallback test |
+| `tests/` | Offline `pytest` suite (`test_ids_rules.py`, `test_filters.py`, `test_database.py`, `test_pcap_handler.py`, `test_notifier.py`, `test_ai_fallback.py`, `test_toolkit.py`) and live-server script (`live_endpoints.py`) |
 
 ### API
 
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/` | Dashboard |
-| `GET` | `/api/interfaces` | Capturable adapters and sniffer state |
+| `GET` | `/api/interfaces` | Capturable adapters, sniffer state and Ollama model name |
+| `GET` | `/api/ai/providers` | Gemini configuration state and Ollama availability/model |
 | `POST` | `/api/sniffer/start` | Start capture on `{ "interface": "<id>" }` |
-| `POST` | `/api/sniffer/stop` | Stop capture (returns immediately) |
-| `POST` | `/api/sniffer/clear` | Clear buffers, alerts and counters |
+| `POST` | `/api/sniffer/stop` | Stop capture (returns immediately; auto-saves session history if >0 packets) |
+| `POST` | `/api/sniffer/clear` | Clear buffers, alerts, counters and last AI report summary |
 | `GET` | `/api/stats` | Traffic summary used as AI context |
-| `POST` | `/api/ai/chat` | `{ "question", "mode": "soc" \| "egitim" }` |
-| `POST` | `/api/ai/explain-packet` | `{ "packet", "alert"?, "mode" }` |
-| `WS` | `/ws/packets` | Live packets, alerts and status events |
+| `GET` | `/api/packets` | Filter buffered packets (`?q=<query>&limit=500`); returns `400` with `errors` for invalid queries |
+| `POST` | `/api/history/save` | Manually save the current session summary to SQLite history |
+| `GET` | `/api/history` | List saved session summaries (newest first, lightweight metadata) |
+| `GET` | `/api/history/{id}` | Get full stored session summary (protocols, top talkers, alerts, AI summary) |
+| `DELETE` | `/api/history/{id}` | Delete a saved session summary |
+| `POST` | `/api/pcap/upload` | Upload raw `.pcap`/`.pcapng` bytes (`application/octet-stream`, optional `?filename=`, max 50 MB; auto-saves history) |
+| `GET` | `/api/pcap/export` | Download captured session packets as `.pcap` |
+| `GET` | `/api/intel/{ip}` | On-demand GeoIP + optional AbuseIPDB reputation lookup (private IPs answered locally) |
+| `GET` | `/api/report` | Download session report (`?format=json\|csv\|md`) |
+| `POST` | `/api/ai/chat` | `{ "question", "mode": "soc" \| "egitim", "provider": "gemini" \| "ollama" }` |
+| `POST` | `/api/ai/explain-packet` | `{ "packet", "alert"?, "mode", "provider" }` |
+| `WS` | `/ws/packets` | Live packets, alerts, status and PCAP reload events |
 
 ## Getting started (Windows)
 
@@ -100,17 +123,25 @@ pip install -r requirements.txt
 
 Python 3.10 or newer is required.
 
-### 3. Add your Gemini API key
+### 3. Configure environment variables (`.env`)
 
-1. Create a free key at [Google AI Studio](https://aistudio.google.com/apikey).
-2. Copy the template and paste your key:
+1. Create a free key at [Google AI Studio](https://aistudio.google.com/apikey) if you want cloud Gemini analysis.
+2. Copy the template and set the keys you need:
 
 ```powershell
 Copy-Item .env.example .env
-notepad .env   # GEMINI_API_KEY=your_gemini_api_key_here
+notepad .env
 ```
 
-The `.env` file is git-ignored. Never commit it. Without a key, capture and IDS still work; only the AI panel is disabled.
+Available settings in `.env.example`:
+
+- `GEMINI_API_KEY`: Google Gemini API key (optional if you only use capture/IDS or local Ollama).
+- `ABUSEIPDB_API_KEY`: optional AbuseIPDB v2 key to show reputation scores in the IP threat-intel drawer.
+- `OLLAMA_URL`: local Ollama endpoint (default `http://localhost:11434`).
+- `OLLAMA_MODEL`: local Ollama model name (default `llama3.2`).
+- `ALERT_WEBHOOK_URL`: optional `http://` or `https://` webhook URL (Discord, Slack or generic JSON) for High/Critical live IDS alerts.
+
+The `.env` file is git-ignored. Never commit it. Without a Gemini key, capture, offline PCAP analysis, IDS, GeoIP and Ollama still work.
 
 ### 4. Run as Administrator
 
@@ -125,20 +156,87 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
 Open <http://127.0.0.1:8000>, pick your adapter, press **Başlat** (Start) and watch the traffic flow.
 
-## Tests
+## Offline PCAP analysis
+
+You do not need Npcap or Administrator privileges to analyze existing `.pcap` or `.pcapng` files:
+
+1. Start the server normally (`python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000`).
+2. Make sure live capture is stopped, then click **Upload PCAP** in the top bar and pick a `.pcap` or `.pcapng` file (up to 50 MB).
+3. Every packet is decoded and checked by the IDS using its original capture timestamp (`pkt.time`). The table shows the last 500 packets while KPI totals, protocol stats, top talkers and alerts reflect the whole file.
+4. Use **Export PCAP** to save the current session's raw packets or **Export Report** (`JSON`, `CSV`, `Markdown`) to export a full summary.
+
+> **Privacy note on GeoIP:** clicking an external IP sends only that IP address to `ip-api.com` over plain HTTP (their free tier is HTTP-only) and, if `ABUSEIPDB_API_KEY` is set, to `api.abuseipdb.com` over HTTPS. Lookups only happen on click and never run automatically in the background.
+
+## Packet query bar
+
+The search input above the packet table (and `GET /api/packets?q=...`) supports space-separated, case-insensitive tokens combined with **AND** logic. It also combines with the protocol filter chips and applies immediately to both incoming live WebSocket packets and loaded PCAP sessions.
+
+| Token | Matches | Example |
+|---|---|---|
+| `proto:<name>` | Packet protocol (`tcp`, `udp`, `dns`, `http`, `https`, `icmp`, `arp`, `quic`) | `proto:dns` |
+| `ip:<addr>` | Exact IPv4/IPv6 or CIDR subnet against `src_ip` or `dst_ip` | `ip:192.0.2.10`, `ip:192.0.2.0/24` |
+| `port:<n>` | Source or destination port (`0`–`65535`) | `port:443` |
+| `alert:<bool>` | Whether the packet triggered an IDS alert (`true` or `false`) | `alert:true` |
+| `<text>` | Case-insensitive substring across IPs, ports, protocol, TCP flags, info and DNS query | `example.com` |
+
+Combined example: `proto:dns ip:192.0.2.0/24 port:53 alert:true example.org`
+
+Invalid tokens (such as `port:abc` or `ip:999.1.1.1`) are reported inline below the toolbar (and return HTTP `400` with `errors` on `/api/packets`).
+
+## Session history
+
+Session summaries are stored locally in an SQLite database at **`data/history.db`** (the `data/` directory and `*.db` / `*.sqlite3` files are created on demand and git-ignored so capture metadata never gets committed).
+
+- **Automatic saves:** stopping a live capture with more than 0 packets, and finishing a PCAP upload.
+- **Manual save:** click **Oturumu Kaydet** in the **Geçmiş** tab (or call `POST /api/history/save`).
+- **Stored fields:** timestamps, source label + `live`/`pcap` type, total packet count, protocol counts, top talkers, up to 200 IDS alerts and the latest successful AI analysis answer (if any).
+- **Read-only view:** clicking **Görüntüle** in the **Geçmiş** tab inspects the saved summary without touching or replacing your active packet buffer.
+
+## Webhook alerting
+
+Set `ALERT_WEBHOOK_URL` in `.env` to forward **High** and **Critical** live IDS alerts in the background (5 s timeout; never blocks packet capture or logs the raw webhook URL). Leave it unset to keep notifications disabled.
+
+- **Supported formats (auto-detected from URL):**
+  - **Discord** (`discord.com/api/webhooks/...` or `discordapp.com/...`): `{"username": "AI Packet Detective", "content": "..."}`
+  - **Slack** (`hooks.slack.com/...`): `{"text": "..."}`
+  - **Generic JSON** (any other `http://` or `https://` URL): `{"source": "ai-packet-detective", "alert": {...}}`
+- **Rate limits & burst protection:**
+  - Per `(rule, src_ip)` cooldown of **300 seconds**
+  - Global cap of **10 messages per minute** (excess alerts are dropped, not queued)
+  - Offline PCAP alerts are **not** sent by default (`NOTIFY_OFFLINE_ALERTS = False` in `backend/notifier.py`)
+
+> **Privacy note on webhooks:** when `ALERT_WEBHOOK_URL` is configured, alert metadata — including source/destination IP addresses, protocol, rule name and alert description — is sent to that external webhook endpoint. Only configure a webhook destination that is authorized to receive your network alert details.
+
+## Local LLM (Ollama)
+
+To run the AI analyst completely offline with [Ollama](https://ollama.com):
 
 ```powershell
-# Offline: retry / fallback / error-message logic (no API calls)
-python tests\test_ai_fallback.py
+ollama serve
+ollama pull llama3.2
+```
 
-# End-to-end against a running server (capture tests need Npcap + Administrator)
-python tests\test_endpoints.py http://127.0.0.1:8000
+Set `OLLAMA_URL` / `OLLAMA_MODEL` in `.env` if you use a custom host or model, then select **Ollama (Local)** in the AI panel header. Your selection is saved in browser `localStorage` and uses the same SOC Expert / Education prompts as Gemini.
+
+## Tests
+
+Install the dev test dependency (`pytest`) and run the fully offline test suite (no internet, Npcap, Administrator privileges or Gemini key required):
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+To run the live end-to-end endpoint checks against a running server (capture checks require Npcap + Administrator):
+
+```powershell
+python tests\live_endpoints.py http://127.0.0.1:8000
 # add --no-ai to skip the Gemini calls
 ```
 
 ## Ethical use disclaimer
 
-This project is built for **education and for monitoring networks you own or are explicitly authorized to monitor**. Capturing other people's traffic without permission may be illegal (e.g. under wiretapping, privacy and computer-misuse laws) and violates their privacy. Packet summaries are sent to Google's Gemini API when you use the AI features, so do not use the AI panel on traffic containing data you are not allowed to share. The IDS rules are intentionally simple and are not a replacement for a production security product. The authors accept no liability for misuse.
+This project is built for **education and for monitoring networks you own or are explicitly authorized to monitor**. Capturing other people's traffic without permission may be illegal (e.g. under wiretapping, privacy and computer-misuse laws) and violates their privacy, and any PCAP files you analyze must be ones you are authorized to inspect. Packet summaries are sent to Google's Gemini API when you use the cloud AI features (use local Ollama if traffic cannot leave your machine), and clicking an external IP sends that IP to `ip-api.com` over plain HTTP, so do not use external lookups or cloud AI on traffic containing data you are not allowed to share. The IDS rules are intentionally simple and are not a replacement for a production security product. The authors accept no liability for misuse.
 
 ## License
 

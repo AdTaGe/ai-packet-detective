@@ -19,7 +19,9 @@
   const MAX_UI_ALERTS = 100;
   const TOP_TALKERS_LIMIT = 8;
   const BANNER_AUTO_HIDE_MS = 5000;
+  const MAX_PCAP_BYTES = 50 * 1024 * 1024;
   const AI_MODE_STORAGE_KEY = 'ai_packet_detective_ai_mode';
+  const AI_PROVIDER_STORAGE_KEY = 'ai_packet_detective_ai_provider';
 
   function loadSavedAIMode() {
     try {
@@ -30,29 +32,51 @@
     }
   }
 
+  function loadSavedAIProvider() {
+    try {
+      const saved = window.localStorage.getItem(AI_PROVIDER_STORAGE_KEY);
+      return saved === 'ollama' ? 'ollama' : 'gemini';
+    } catch (_) {
+      return 'gemini';
+    }
+  }
+
   const state = {
     ws: null,
     wsConnected: false,
     reconnectTimer: null,
     isSniffing: false,
+    pcapUploading: false,
     userStopped: false, // Kullanıcı Durdur'a bastıysa gecikmeli is_running=true olaylarını yok say
     activeInterface: null,
+    activeInterfaceLabel: null,
+    sourceKind: null, // null | 'live' | 'pcap'
     aiConfigured: false,
+    ollamaModel: 'llama3.2',
+    ollamaAvailable: null,
     aiBusy: false,
     aiMode: loadSavedAIMode(), // 'soc' | 'egitim'
+    aiProvider: loadSavedAIProvider(), // 'gemini' | 'ollama'
 
-    activeTab: 'traffic', // 'traffic' | 'alerts' | 'charts'
+    activeTab: 'traffic', // 'traffic' | 'alerts' | 'charts' | 'history'
     unreadAlerts: 0,
 
     packets: [],        // Yakalanan son 500 paket
     alerts: [],         // Tetiklenen son uyarılar
     protocolCounts: {}, // Protokol dağılımı sayacı
+    topTalkers: null,   // Oturum genelinde en çok konuşan IP'ler (büyük PCAP'lerde tüm dosya)
     totalPackets: 0,
+    totalAlerts: 0,
     lastDns: '-',
 
     selectedProtocol: 'ALL',
     searchQuery: '',
+    parsedFilter: null,
     autoScroll: true,
+
+    historySessions: [],
+    historyDetail: null,
+    historyLoading: false,
 
     selectedPacket: null, // Modalda açık olan paket
     chatHistory: [],      // AI sohbet bağlamı için kısa geçmiş
@@ -110,6 +134,12 @@
     startBtn: document.getElementById('startBtn'),
     stopBtn: document.getElementById('stopBtn'),
     clearBtn: document.getElementById('clearBtn'),
+    pcapFileInput: document.getElementById('pcapFileInput'),
+    uploadPcapBtn: document.getElementById('uploadPcapBtn'),
+    exportPcapBtn: document.getElementById('exportPcapBtn'),
+    reportDropdown: document.getElementById('reportDropdown'),
+    exportReportBtn: document.getElementById('exportReportBtn'),
+    exportReportMenu: document.getElementById('exportReportMenu'),
 
     systemBanner: document.getElementById('systemBanner'),
     systemBannerText: document.getElementById('systemBannerText'),
@@ -125,13 +155,16 @@
     tabBtnTraffic: document.getElementById('tabBtnTraffic'),
     tabBtnAlerts: document.getElementById('tabBtnAlerts'),
     tabBtnCharts: document.getElementById('tabBtnCharts'),
+    tabBtnHistory: document.getElementById('tabBtnHistory'),
     alertsUnreadBadge: document.getElementById('alertsUnreadBadge'),
     panelTraffic: document.getElementById('panelTraffic'),
     panelAlerts: document.getElementById('panelAlerts'),
     panelCharts: document.getElementById('panelCharts'),
+    panelHistory: document.getElementById('panelHistory'),
 
     protocolPills: document.getElementById('protocolPills'),
     searchInput: document.getElementById('searchInput'),
+    queryErrorHint: document.getElementById('queryErrorHint'),
     autoScrollToggle: document.getElementById('autoScrollToggle'),
     visibleCountBadge: document.getElementById('visibleCountBadge'),
     packetTableWrapper: document.getElementById('packetTableWrapper'),
@@ -145,8 +178,15 @@
     talkersSubtitle: document.getElementById('talkersSubtitle'),
     topTalkersList: document.getElementById('topTalkersList'),
 
+    saveHistoryBtn: document.getElementById('saveHistoryBtn'),
+    refreshHistoryBtn: document.getElementById('refreshHistoryBtn'),
+    historyListView: document.getElementById('historyListView'),
+    historyDetailView: document.getElementById('historyDetailView'),
+
     aiStatusBadge: document.getElementById('aiStatusBadge'),
     aiModeToggle: document.getElementById('aiModeToggle'),
+    aiProviderSelect: document.getElementById('aiProviderSelect'),
+    aiModelHint: document.getElementById('aiModelHint'),
     chatMessages: document.getElementById('chatMessages'),
     chatForm: document.getElementById('chatForm'),
     chatInput: document.getElementById('chatInput'),
@@ -159,6 +199,11 @@
     closeModalBtn: document.getElementById('closeModalBtn'),
     modalCloseFooterBtn: document.getElementById('modalCloseFooterBtn'),
     modalExplainBtn: document.getElementById('modalExplainBtn'),
+
+    intelDrawer: document.getElementById('intelDrawer'),
+    intelDrawerIp: document.getElementById('intelDrawerIp'),
+    intelDrawerBody: document.getElementById('intelDrawerBody'),
+    closeIntelDrawerBtn: document.getElementById('closeIntelDrawerBtn'),
   };
 
   // =========================================================================
@@ -172,6 +217,72 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  /**
+   * IP adresinin genel (dış / internet) bir adres olup olmadığını yerel olarak kontrol eder.
+   * Özel (RFC 1918), loopback, link-local, multicast, rezerve, CGNAT ve dokümantasyon
+   * (RFC 5737) IP'leri ile MAC adresleri tıklanabilir yapılmaz.
+   */
+  function isExternalIp(rawIp) {
+    if (!rawIp || typeof rawIp !== 'string') return false;
+    const ip = rawIp.trim();
+    if (!ip || ip === '-') return false;
+
+    // IPv4 kontrolü
+    const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4) {
+      const a = Number(v4[1]);
+      const b = Number(v4[2]);
+      const c = Number(v4[3]);
+      const d = Number(v4[4]);
+      if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+      if (a === 0 || a === 10 || a === 127) return false;
+      if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
+      if (a === 169 && b === 254) return false;           // Link-local
+      if (a === 172 && b >= 16 && b <= 31) return false;  // RFC 1918
+      if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // IETF / TEST-NET-1
+      if (a === 192 && b === 168) return false;           // RFC 1918
+      if (a === 198 && (b === 18 || b === 19)) return false; // Benchmarking
+      if (a === 198 && b === 51 && c === 100) return false;  // TEST-NET-2
+      if (a === 203 && b === 0 && c === 113) return false;   // TEST-NET-3
+      if (a >= 224) return false;                         // Multicast & Reserved
+      return true;
+    }
+
+    // MAC adreslerini IPv6 ile karıştırma (xx:xx:xx:xx:xx:xx)
+    if (/^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/.test(ip)) return false;
+
+    // IPv6 kontrolü
+    if (ip.includes(':') && /^[0-9a-fA-F:]+$/.test(ip)) {
+      const lower = ip.toLowerCase();
+      if (lower === '::' || lower === '::1') return false;
+      if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+        return false; // Link-local fe80::/10
+      }
+      if (lower.startsWith('fc') || lower.startsWith('fd')) return false; // ULA özel
+      if (lower.startsWith('ff')) return false;                           // Multicast
+      if (lower.startsWith('2001:db8:')) return false;                    // Dokümantasyon
+      return true;
+    }
+
+    return false;
+  }
+
+  function countryCodeToFlag(countryCode) {
+    if (!countryCode || typeof countryCode !== 'string') return '';
+    const upper = countryCode.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(upper)) return '';
+    return String.fromCodePoint(
+      0x1F1E6 + (upper.charCodeAt(0) - 65),
+      0x1F1E6 + (upper.charCodeAt(1) - 65)
+    );
+  }
+
+  function renderIpHtml(ip) {
+    const safeIp = escapeHtml(ip || '-');
+    if (!isExternalIp(ip)) return safeIp;
+    return `<button type="button" class="ip-intel-btn" data-ip="${safeIp}" title="${safeIp} — GeoIP ve tehdit istihbaratı">${safeIp}</button>`;
   }
 
   function renderSafeMarkdown(rawText) {
@@ -270,6 +381,7 @@
     { key: 'traffic', btn: el.tabBtnTraffic, panel: el.panelTraffic },
     { key: 'alerts', btn: el.tabBtnAlerts, panel: el.panelAlerts },
     { key: 'charts', btn: el.tabBtnCharts, panel: el.panelCharts },
+    { key: 'history', btn: el.tabBtnHistory, panel: el.panelHistory },
   ];
 
   function updateUnreadAlertsBadge() {
@@ -317,6 +429,8 @@
       requestAnimationFrame(() => {
         el.packetTableWrapper.scrollTop = el.packetTableWrapper.scrollHeight;
       });
+    } else if (target.key === 'history') {
+      loadHistorySessions();
     }
   }
 
@@ -407,33 +521,48 @@
     if (!el.topTalkersList) return;
 
     const pktCount = state.packets.length;
-    if (el.talkersSubtitle) {
-      el.talkersSubtitle.textContent = `son ${pktCount.toLocaleString('tr-TR')} paket`;
-    }
+    const useFullTalkers =
+      Array.isArray(state.topTalkers) &&
+      state.topTalkers.length > 0 &&
+      state.totalPackets > pktCount;
 
-    if (pktCount === 0) {
-      el.topTalkersList.innerHTML = '<li class="list-empty">Henüz veri yok.</li>';
-      return;
-    }
-
-    const ipCounts = new Map();
+    let top = [];
     let totalHits = 0;
-    const isValidIp = (val) => Boolean(val && val !== '-' && val !== 'N/A' && val !== 'Bilinmiyor');
 
-    for (const pkt of state.packets) {
-      if (isValidIp(pkt.src_ip)) {
-        ipCounts.set(pkt.src_ip, (ipCounts.get(pkt.src_ip) || 0) + 1);
-        totalHits += 1;
+    if (useFullTalkers) {
+      if (el.talkersSubtitle) {
+        el.talkersSubtitle.textContent = `tüm oturum (${state.totalPackets.toLocaleString('tr-TR')} pkt)`;
       }
-      if (isValidIp(pkt.dst_ip)) {
-        ipCounts.set(pkt.dst_ip, (ipCounts.get(pkt.dst_ip) || 0) + 1);
-        totalHits += 1;
+      top = state.topTalkers.slice(0, TOP_TALKERS_LIMIT);
+      totalHits = top.reduce((sum, [, count]) => sum + Number(count || 0), 0);
+    } else {
+      if (el.talkersSubtitle) {
+        el.talkersSubtitle.textContent = `son ${pktCount.toLocaleString('tr-TR')} paket`;
       }
+
+      if (pktCount === 0) {
+        el.topTalkersList.innerHTML = '<li class="list-empty">Henüz veri yok.</li>';
+        return;
+      }
+
+      const ipCounts = new Map();
+      const isValidIp = (val) => Boolean(val && val !== '-' && val !== 'N/A' && val !== 'Bilinmiyor');
+
+      for (const pkt of state.packets) {
+        if (isValidIp(pkt.src_ip)) {
+          ipCounts.set(pkt.src_ip, (ipCounts.get(pkt.src_ip) || 0) + 1);
+          totalHits += 1;
+        }
+        if (isValidIp(pkt.dst_ip)) {
+          ipCounts.set(pkt.dst_ip, (ipCounts.get(pkt.dst_ip) || 0) + 1);
+          totalHits += 1;
+        }
+      }
+
+      top = Array.from(ipCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, TOP_TALKERS_LIMIT);
     }
-
-    const top = Array.from(ipCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, TOP_TALKERS_LIMIT);
 
     if (top.length === 0 || totalHits === 0) {
       el.topTalkersList.innerHTML = '<li class="list-empty">Henüz veri yok.</li>';
@@ -449,10 +578,10 @@
           <li class="talker-row">
             <span class="talker-rank">${index + 1}.</span>
             <div class="stat-name" title="${safeIp}">
-              <div>${safeIp}</div>
+              <div>${renderIpHtml(ip)}</div>
               <div class="bar mt-1" aria-hidden="true"><span style="width:${pctWidth.toFixed(1)}%"></span></div>
             </div>
-            <span class="stat-num">${escapeHtml(count.toLocaleString('tr-TR'))} pkt</span>
+            <span class="stat-num">${escapeHtml(Number(count).toLocaleString('tr-TR'))} pkt</span>
             <span class="stat-pct">${escapeHtml(formatPercent(ratio))}</span>
           </li>
         `;
@@ -540,20 +669,83 @@
     el.connectionDot.className = `status-dot is-${connState}`;
     if (el.connectionBadge) el.connectionBadge.dataset.state = connState;
 
-    el.startBtn.disabled = !state.wsConnected || state.isSniffing;
+    el.startBtn.disabled = !state.wsConnected || state.isSniffing || state.pcapUploading;
     el.stopBtn.disabled = !state.isSniffing;
-    el.interfaceSelect.disabled = state.isSniffing;
+    el.interfaceSelect.disabled = state.isSniffing || state.pcapUploading;
+    if (el.uploadPcapBtn) {
+      el.uploadPcapBtn.disabled = state.isSniffing || state.pcapUploading;
+    }
   }
 
   function updateAIStatusBadge(configured) {
-    state.aiConfigured = Boolean(configured);
+    if (configured !== undefined) {
+      state.aiConfigured = Boolean(configured);
+    }
     if (!el.aiStatusBadge) return;
+
+    if (state.aiProvider === 'ollama') {
+      if (state.ollamaAvailable === true) {
+        el.aiStatusBadge.textContent = 'OLLAMA HAZIR';
+        el.aiStatusBadge.className = 'tag tag-ok';
+      } else if (state.ollamaAvailable === false) {
+        el.aiStatusBadge.textContent = 'OLLAMA KAPALI';
+        el.aiStatusBadge.className = 'tag tag-warn';
+      } else {
+        el.aiStatusBadge.textContent = 'YEREL LLM';
+        el.aiStatusBadge.className = 'tag';
+      }
+      return;
+    }
+
     if (state.aiConfigured) {
       el.aiStatusBadge.textContent = 'API HAZIR';
       el.aiStatusBadge.className = 'tag tag-ok';
     } else {
       el.aiStatusBadge.textContent = 'API ANAHTARI EKSİK';
       el.aiStatusBadge.className = 'tag tag-warn';
+    }
+  }
+
+  function updateAIProviderUI() {
+    if (el.aiProviderSelect) {
+      el.aiProviderSelect.value = state.aiProvider;
+    }
+    if (el.aiModelHint) {
+      el.aiModelHint.textContent =
+        state.aiProvider === 'ollama'
+          ? `ollama · ${state.ollamaModel}`
+          : 'gemini-2.5-pro → 2.5-flash';
+    }
+    updateAIStatusBadge();
+  }
+
+  function setAIProvider(provider) {
+    state.aiProvider = provider === 'ollama' ? 'ollama' : 'gemini';
+    try {
+      window.localStorage.setItem(AI_PROVIDER_STORAGE_KEY, state.aiProvider);
+    } catch (_) {
+      // Depolama kapalıysa yalnızca oturum içi state güncellenir
+    }
+    updateAIProviderUI();
+  }
+
+  async function loadAIProviders() {
+    try {
+      const res = await fetch('/api/ai/providers');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.gemini) {
+        state.aiConfigured = Boolean(data.gemini.configured);
+      }
+      if (data.ollama) {
+        if (data.ollama.model) state.ollamaModel = String(data.ollama.model);
+        if (typeof data.ollama.available === 'boolean') {
+          state.ollamaAvailable = data.ollama.available;
+        }
+      }
+      updateAIProviderUI();
+    } catch (_) {
+      // Sessiz geç; /api/interfaces ve WebSocket init temel durumu zaten verir
     }
   }
 
@@ -580,11 +772,27 @@
     el.statTotalPackets.textContent = state.totalPackets.toLocaleString('tr-TR');
     const activeProtoCount = Object.values(state.protocolCounts).filter((v) => v > 0).length;
     el.statActiveProtocols.textContent = String(activeProtoCount);
-    el.statTotalAlerts.textContent = String(state.alerts.length);
-    el.statTotalAlerts.classList.toggle('is-hot', state.alerts.length > 0);
+    const displayedAlerts = Math.max(state.totalAlerts, state.alerts.length);
+    el.statTotalAlerts.textContent = displayedAlerts.toLocaleString('tr-TR');
+    el.statTotalAlerts.classList.toggle('is-hot', displayedAlerts > 0);
     el.statLastDns.textContent = state.lastDns || '-';
     el.statLastDns.title = state.lastDns || '-';
     scheduleAnalyticsUpdate();
+  }
+
+  function syncSourceLabelOption(sourceKind, label) {
+    if (!el.interfaceSelect) return;
+    const existing = el.interfaceSelect.querySelector('option[data-pcap-option="true"]');
+    if (existing) existing.remove();
+
+    if (sourceKind === 'pcap' && label) {
+      const opt = document.createElement('option');
+      opt.value = '__pcap__';
+      opt.dataset.pcapOption = 'true';
+      opt.textContent = label;
+      el.interfaceSelect.insertBefore(opt, el.interfaceSelect.firstChild);
+      el.interfaceSelect.value = '__pcap__';
+    }
   }
 
   // =========================================================================
@@ -621,7 +829,14 @@
         state.isSniffing = backendRunning;
       }
       state.activeInterface = data.active_interface || null;
+      state.activeInterfaceLabel = data.active_interface_label || null;
+      state.sourceKind = data.source_kind || null;
+      if (data.ollama_model) {
+        state.ollamaModel = String(data.ollama_model);
+      }
+      syncSourceLabelOption(state.sourceKind, state.activeInterfaceLabel);
       updateAIStatusBadge(data.ai_configured);
+      updateAIProviderUI();
       updateConnectionUI();
     } catch (_) {
       showBanner('Ağ arayüzleri alınamadı. Sunucunun çalıştığından emin olun.', 'error');
@@ -630,8 +845,8 @@
 
   async function startSniffer() {
     const selectedId = el.interfaceSelect.value;
-    if (!selectedId) {
-      showBanner('Lütfen dinlemek için listeden bir ağ arayüzü seçin.', 'warning');
+    if (!selectedId || selectedId === '__pcap__') {
+      showBanner('Canlı yakalama başlatmak için listeden bir ağ arayüzü seçin.', 'warning');
       return;
     }
 
@@ -656,6 +871,10 @@
       } else {
         state.isSniffing = true;
         state.activeInterface = selectedId;
+        state.sourceKind = 'live';
+        state.activeInterfaceLabel = data.interface_label || selectedLabel;
+        syncSourceLabelOption('live', null);
+        el.interfaceSelect.value = selectedId;
         showBanner(data.message || 'Paket yakalama başlatıldı.', 'success');
       }
     } catch (_) {
@@ -676,6 +895,11 @@
       const res = await fetch('/api/sniffer/stop', { method: 'POST' });
       if (!res.ok) {
         showBanner('Sniffer durdurulurken sunucu hatası oluştu.', 'error');
+      } else {
+        const data = await res.json().catch(() => ({}));
+        if (data.saved_session_id && state.activeTab === 'history') {
+          loadHistorySessions();
+        }
       }
     } catch (_) {
       showBanner('Sniffer durdurulurken bağlantı hatası oluştu.', 'error');
@@ -695,9 +919,16 @@
     state.packets = [];
     state.alerts = [];
     state.protocolCounts = {};
+    state.topTalkers = null;
     state.totalPackets = 0;
+    state.totalAlerts = 0;
     state.lastDns = '-';
     state.unreadAlerts = 0;
+    if (state.sourceKind === 'pcap') {
+      state.sourceKind = null;
+      state.activeInterfaceLabel = null;
+      syncSourceLabelOption(null, null);
+    }
     updateUnreadAlertsBadge();
     renderPacketTable();
     renderAlertsList();
@@ -705,39 +936,445 @@
   }
 
   // =========================================================================
-  // PAKET TABLOSU FİLTRELEME VE GÜVENLİ RENDER
+  // PCAP YÜKLEME / DIŞA AKTARIM VE OTURUM RAPORU İNDİRME
   // =========================================================================
-  function matchesFilter(pkt) {
-    if (state.selectedProtocol !== 'ALL' && pkt.protocol !== state.selectedProtocol) {
-      return false;
+  function parseDownloadFilename(contentDisposition, fallback) {
+    if (!contentDisposition) return fallback;
+    const match = contentDisposition.match(/filename="?([^";]+)"?/i);
+    return match && match[1] ? match[1].trim() : fallback;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function uploadPcapFile(file) {
+    if (!file) return;
+    if (state.isSniffing) {
+      showBanner('Canlı yakalama aktifken PCAP yüklenemez. Önce Durdur butonuna basın.', 'warning');
+      return;
     }
-    if (state.searchQuery) {
-      const q = state.searchQuery.toLowerCase();
-      const haystack = [
+    const lowerName = (file.name || '').toLowerCase();
+    if (!lowerName.endsWith('.pcap') && !lowerName.endsWith('.pcapng')) {
+      showBanner('Yalnızca .pcap veya .pcapng uzantılı yakalama dosyaları yüklenebilir.', 'warning');
+      return;
+    }
+    if (file.size > MAX_PCAP_BYTES) {
+      showBanner('Dosya 50 MB sınırını aşıyor. Daha küçük bir PCAP dosyası seçin.', 'error');
+      return;
+    }
+
+    state.pcapUploading = true;
+    updateConnectionUI();
+    showBanner(`PCAP dosyası analiz ediliyor: ${file.name}...`, 'warning');
+
+    try {
+      const res = await fetch(`/api/pcap/upload?filename=${encodeURIComponent(file.name)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        showBanner(data.error || 'PCAP dosyası yüklenemedi.', 'error');
+        return;
+      }
+
+      const label = data.source_label || `PCAP: ${file.name}`;
+      const suffix = data.truncated ? ' (dosya sonu kesikti, okunan paketler yüklendi)' : '';
+      showBanner(
+        `${label} yüklendi — ${Number(data.packets_parsed || 0).toLocaleString('tr-TR')} paket, ` +
+        `${Number(data.alerts || 0).toLocaleString('tr-TR')} uyarı${suffix}.`,
+        'success'
+      );
+      if (state.activeTab === 'history') {
+        loadHistorySessions();
+      }
+    } catch (_) {
+      showBanner('PCAP yüklenirken sunucuya ulaşılamadı.', 'error');
+    } finally {
+      state.pcapUploading = false;
+      if (el.pcapFileInput) el.pcapFileInput.value = '';
+      updateConnectionUI();
+    }
+  }
+
+  async function exportPcapFile() {
+    try {
+      const res = await fetch('/api/pcap/export');
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showBanner(data.error || 'Dışa aktarılacak paket bulunamadı.', 'warning');
+        return;
+      }
+      const blob = await res.blob();
+      const fname = parseDownloadFilename(
+        res.headers.get('content-disposition'),
+        'ai-packet-detective.pcap'
+      );
+      triggerBlobDownload(blob, fname);
+      showBanner(`PCAP indirildi: ${fname}`, 'success');
+    } catch (_) {
+      showBanner('PCAP dışa aktarılırken bağlantı hatası oluştu.', 'error');
+    }
+  }
+
+  function closeReportMenu() {
+    if (!el.exportReportMenu || !el.exportReportBtn) return;
+    el.exportReportMenu.classList.add('hidden');
+    el.exportReportBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleReportMenu() {
+    if (!el.exportReportMenu || !el.exportReportBtn) return;
+    const willOpen = el.exportReportMenu.classList.contains('hidden');
+    el.exportReportMenu.classList.toggle('hidden', !willOpen);
+    el.exportReportBtn.setAttribute('aria-expanded', String(willOpen));
+  }
+
+  async function exportSessionReport(format) {
+    closeReportMenu();
+    try {
+      const res = await fetch(`/api/report?format=${encodeURIComponent(format)}`);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showBanner(data.error || 'Oturum raporu oluşturulamadı.', 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const fname = parseDownloadFilename(
+        res.headers.get('content-disposition'),
+        `ai-packet-detective-report.${format}`
+      );
+      triggerBlobDownload(blob, fname);
+      showBanner(`Rapor indirildi: ${fname}`, 'success');
+    } catch (_) {
+      showBanner('Rapor indirilirken bağlantı hatası oluştu.', 'error');
+    }
+  }
+
+  // =========================================================================
+  // PAKET TABLOSU FİLTRELEME (backend/filters.py İLE BİREBİR) VE GÜVENLİ RENDER
+  // =========================================================================
+  const FILTER_ALLOWED_PROTOCOLS = new Set([
+    'tcp', 'udp', 'dns', 'http', 'https', 'icmp', 'arp', 'quic',
+  ]);
+  const FILTER_STRUCTURED_KEYS = new Set(['proto', 'ip', 'port', 'alert']);
+  const QUERY_DEBOUNCE_MS = 150;
+  let queryDebounceTimer = null;
+
+  function parseIPv4BigInt(raw) {
+    const parts = raw.split('.');
+    if (parts.length !== 4) return null;
+    let acc = 0n;
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part)) return null;
+      const num = Number(part);
+      if (num < 0 || num > 255 || String(num) !== part) return null;
+      acc = (acc << 8n) | BigInt(num);
+    }
+    return acc;
+  }
+
+  function parseIPv6BigInt(raw) {
+    if (!raw || !raw.includes(':')) return null;
+    const dblSplit = raw.split('::');
+    if (dblSplit.length > 2) return null;
+
+    const parseGroups = (segment) => {
+      if (!segment) return [];
+      const parts = segment.split(':');
+      const out = [];
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (i === parts.length - 1 && part.includes('.')) {
+          const v4 = parseIPv4BigInt(part);
+          if (v4 === null) return null;
+          out.push(Number((v4 >> 16n) & 0xffffn));
+          out.push(Number(v4 & 0xffffn));
+        } else {
+          if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+          out.push(parseInt(part, 16));
+        }
+      }
+      return out;
+    };
+
+    const left = parseGroups(dblSplit[0]);
+    if (left === null) return null;
+    let groups;
+    if (dblSplit.length === 2) {
+      const right = parseGroups(dblSplit[1]);
+      if (right === null) return null;
+      const missing = 8 - (left.length + right.length);
+      if (missing < 1) return null;
+      groups = [...left, ...new Array(missing).fill(0), ...right];
+    } else {
+      if (left.length !== 8) return null;
+      groups = left;
+    }
+
+    let acc = 0n;
+    for (const g of groups) {
+      acc = (acc << 16n) | BigInt(g);
+    }
+    return acc;
+  }
+
+  function parseIpAddress(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-') return null;
+    // MAC adreslerini IPv6 ile karıştırma
+    if (/^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$/.test(trimmed)) return null;
+    if (trimmed.includes('.')) {
+      const v4 = parseIPv4BigInt(trimmed);
+      if (v4 !== null) return { version: 4, value: v4 };
+    }
+    if (trimmed.includes(':')) {
+      const v6 = parseIPv6BigInt(trimmed);
+      if (v6 !== null) return { version: 6, value: v6 };
+    }
+    return null;
+  }
+
+  function parseIpRule(rawVal) {
+    if (!rawVal) return null;
+    if (rawVal.includes('/')) {
+      const pieces = rawVal.split('/');
+      if (pieces.length !== 2) return null;
+      const addr = parseIpAddress(pieces[0]);
+      if (!addr || !/^\d+$/.test(pieces[1])) return null;
+      const prefix = Number(pieces[1]);
+      const bits = addr.version === 4 ? 32 : 128;
+      if (prefix < 0 || prefix > bits) return null;
+      const allOnes = (1n << BigInt(bits)) - 1n;
+      const mask = prefix === 0 ? 0n : ((allOnes << BigInt(bits - prefix)) & allOnes);
+      return {
+        isNetwork: true,
+        version: addr.version,
+        network: addr.value & mask,
+        mask,
+      };
+    }
+    const addr = parseIpAddress(rawVal);
+    if (!addr) return null;
+    return { isNetwork: false, version: addr.version, value: addr.value };
+  }
+
+  function parseFilterQuery(text) {
+    const raw = (text || '').trim();
+    const result = {
+      raw,
+      protocols: [],
+      ips: [],
+      ports: [],
+      alerts: [],
+      terms: [],
+      errors: [],
+    };
+    if (!raw) return result;
+
+    for (const token of raw.split(/\s+/)) {
+      const lower = token.toLowerCase();
+      const colonIdx = lower.indexOf(':');
+      const key = colonIdx > 0 ? lower.slice(0, colonIdx) : '';
+      const val = colonIdx > 0 ? lower.slice(colonIdx + 1) : '';
+
+      if (colonIdx > 0 && FILTER_STRUCTURED_KEYS.has(key)) {
+        if (key === 'proto') {
+          if (!val) {
+            result.errors.push("Geçersiz protokol filtresi: 'proto:' değeri boş olamaz.");
+          } else if (!FILTER_ALLOWED_PROTOCOLS.has(val)) {
+            result.errors.push(
+              `Geçersiz protokol: '${val}' (desteklenenler: arp, dns, http, https, icmp, quic, tcp, udp).`
+            );
+          } else {
+            result.protocols.push(val);
+          }
+        } else if (key === 'ip') {
+          const rawVal = token.slice(colonIdx + 1);
+          if (!rawVal) {
+            result.errors.push("Geçersiz IP filtresi: 'ip:' değeri boş olamaz.");
+          } else {
+            const rule = parseIpRule(rawVal);
+            if (!rule) {
+              result.errors.push(
+                `Geçersiz IP veya CIDR adresi: '${rawVal}' (ör. ip:192.0.2.10 veya ip:192.0.2.0/24).`
+              );
+            } else {
+              result.ips.push(rule);
+            }
+          }
+        } else if (key === 'port') {
+          if (!val || !/^\d+$/.test(val)) {
+            result.errors.push(
+              `Geçersiz port numarası: '${val}' (0-65535 arası tam sayı olmalı).`
+            );
+          } else {
+            const portNum = Number(val);
+            if (portNum >= 0 && portNum <= 65535) {
+              result.ports.push(portNum);
+            } else {
+              result.errors.push(`Port aralığı dışında: '${val}' (0-65535 arası olmalı).`);
+            }
+          }
+        } else if (key === 'alert') {
+          if (val === 'true') {
+            result.alerts.push(true);
+          } else if (val === 'false') {
+            result.alerts.push(false);
+          } else {
+            result.errors.push(
+              `Geçersiz uyarı değeri: '${val}' ('true' veya 'false' olmalı).`
+            );
+          }
+        }
+      } else {
+        result.terms.push(lower);
+      }
+    }
+
+    return result;
+  }
+
+  function packetHasAlert(pkt) {
+    if (!pkt) return false;
+    if (pkt.has_alert) return true;
+    if (Array.isArray(pkt.alert_ids) && pkt.alert_ids.length > 0) return true;
+    return Boolean(pkt.alert);
+  }
+
+  function matchesParsedFilter(pkt, flt) {
+    if (!flt) return true;
+    if (
+      flt.protocols.length === 0 &&
+      flt.ips.length === 0 &&
+      flt.ports.length === 0 &&
+      flt.alerts.length === 0 &&
+      flt.terms.length === 0
+    ) {
+      return true;
+    }
+
+    // 1) Protokol
+    if (flt.protocols.length > 0) {
+      const pktProto = String(pkt.protocol || '').trim().toLowerCase();
+      const infoLower = String(pkt.info || '').toLowerCase();
+      for (const wanted of flt.protocols) {
+        if (wanted === 'quic') {
+          if (!(pktProto === 'quic' || (pktProto === 'https' && infoLower.includes('quic')))) {
+            return false;
+          }
+        } else if (pktProto !== wanted) {
+          return false;
+        }
+      }
+    }
+
+    // 2) IP / CIDR
+    if (flt.ips.length > 0) {
+      const candidates = [parseIpAddress(pkt.src_ip), parseIpAddress(pkt.dst_ip)].filter(Boolean);
+      if (candidates.length === 0) return false;
+      for (const rule of flt.ips) {
+        const ok = candidates.some((cand) => {
+          if (cand.version !== rule.version) return false;
+          return rule.isNetwork
+            ? (cand.value & rule.mask) === rule.network
+            : cand.value === rule.value;
+        });
+        if (!ok) return false;
+      }
+    }
+
+    // 3) Port
+    if (flt.ports.length > 0) {
+      const sp = pkt.src_port !== null && pkt.src_port !== undefined ? Number(pkt.src_port) : null;
+      const dp = pkt.dst_port !== null && pkt.dst_port !== undefined ? Number(pkt.dst_port) : null;
+      for (const wantedPort of flt.ports) {
+        if (wantedPort !== sp && wantedPort !== dp) return false;
+      }
+    }
+
+    // 4) Uyarı durumu
+    if (flt.alerts.length > 0) {
+      const hasAlert = packetHasAlert(pkt);
+      for (const wantedAlert of flt.alerts) {
+        if (hasAlert !== wantedAlert) return false;
+      }
+    }
+
+    // 5) Serbest metin kelimeleri
+    if (flt.terms.length > 0) {
+      const parts = [
         pkt.src_ip,
         pkt.dst_ip,
         pkt.src_port,
         pkt.dst_port,
         pkt.protocol,
-        pkt.tcp_flags,
         pkt.info,
+        pkt.tcp_flags,
         pkt.dns_query,
-        pkt.payload_preview,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
+      ].filter((v) => v !== null && v !== undefined && v !== '');
+      if (pkt.src_ip && pkt.src_port !== null && pkt.src_port !== undefined) {
+        parts.push(`${pkt.src_ip}:${pkt.src_port}`);
+      }
+      if (pkt.dst_ip && pkt.dst_port !== null && pkt.dst_port !== undefined) {
+        parts.push(`${pkt.dst_ip}:${pkt.dst_port}`);
+      }
+      const haystack = parts.join(' ').toLowerCase();
+      for (const term of flt.terms) {
+        if (!haystack.includes(term)) return false;
+      }
+    }
+
+    return true;
+  }
+
+  function updateQueryErrorUI(errors) {
+    if (!el.queryErrorHint || !el.searchInput) return;
+    if (errors && errors.length > 0) {
+      el.queryErrorHint.textContent = errors.join(' · ');
+      el.queryErrorHint.classList.remove('hidden');
+      el.searchInput.classList.add('is-invalid');
+      el.searchInput.setAttribute('aria-invalid', 'true');
+    } else {
+      el.queryErrorHint.textContent = '';
+      el.queryErrorHint.classList.add('hidden');
+      el.searchInput.classList.remove('is-invalid');
+      el.searchInput.removeAttribute('aria-invalid');
+    }
+  }
+
+  function updateVisibleCountBadge(visibleCount) {
+    if (!el.visibleCountBadge) return;
+    const total = state.packets.length;
+    el.visibleCountBadge.textContent = `${visibleCount} / ${total}`;
+  }
+
+  function matchesFilter(pkt) {
+    if (state.selectedProtocol !== 'ALL' && pkt.protocol !== state.selectedProtocol) {
+      return false;
+    }
+    if (state.parsedFilter) {
+      return matchesParsedFilter(pkt, state.parsedFilter);
     }
     return true;
   }
 
   function formatEndpoint(ip, port) {
-    const safeIp = escapeHtml(ip || '-');
+    const ipHtml = renderIpHtml(ip || '-');
     if (port !== null && port !== undefined && port !== '') {
-      return `${safeIp}<span class="ep-sep">:</span><span class="ep-port">${escapeHtml(port)}</span>`;
+      return `${ipHtml}<span class="ep-sep">:</span><span class="ep-port">${escapeHtml(port)}</span>`;
     }
-    return safeIp;
+    return ipHtml;
   }
 
   function createPacketRowElement(pkt, animate = false) {
@@ -766,7 +1403,10 @@
       </td>
     `;
 
-    tr.addEventListener('click', () => openPacketModal(pkt));
+    tr.addEventListener('click', (ev) => {
+      if (ev.target.closest('.ip-intel-btn')) return;
+      openPacketModal(pkt);
+    });
     tr.addEventListener('keydown', (ev) => {
       if (ev.target !== tr) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
@@ -789,7 +1429,7 @@
   function renderPacketTable() {
     el.packetTableBody.innerHTML = '';
     const filtered = state.packets.filter(matchesFilter);
-    el.visibleCountBadge.textContent = `${filtered.length} görünür`;
+    updateVisibleCountBadge(filtered.length);
 
     if (filtered.length === 0) {
       const emptyTr = document.createElement('tr');
@@ -818,15 +1458,27 @@
 
   function appendPacketToUI(pkt) {
     state.packets.push(pkt);
+    let evictedId = null;
     if (state.packets.length > MAX_UI_PACKETS) {
-      state.packets.shift();
+      const evicted = state.packets.shift();
+      evictedId = evicted ? String(evicted.id) : null;
     }
 
-    if (!matchesFilter(pkt)) {
-      return;
+    // Tampondan düşen en eski paket tabloda görünüyorsa DOM'dan da kaldır
+    if (evictedId && el.packetTableBody.firstElementChild) {
+      const firstRow = el.packetTableBody.firstElementChild;
+      if (firstRow.dataset && firstRow.dataset.packetId === evictedId) {
+        el.packetTableBody.removeChild(firstRow);
+      }
     }
 
     const emptyRow = document.getElementById('tableEmptyRow');
+    if (!matchesFilter(pkt)) {
+      const currentVisible = emptyRow ? 0 : el.packetTableBody.children.length;
+      updateVisibleCountBadge(currentVisible);
+      return;
+    }
+
     if (emptyRow) emptyRow.remove();
 
     el.packetTableBody.appendChild(createPacketRowElement(pkt, true));
@@ -835,7 +1487,7 @@
       el.packetTableBody.removeChild(el.packetTableBody.firstElementChild);
     }
 
-    el.visibleCountBadge.textContent = `${el.packetTableBody.children.length} görünür`;
+    updateVisibleCountBadge(el.packetTableBody.children.length);
 
     if (state.autoScroll) {
       el.packetTableWrapper.scrollTop = el.packetTableWrapper.scrollHeight;
@@ -856,15 +1508,15 @@
       medium: 'ORTA',
     };
 
-    const metaParts = [];
+    const metaChunks = [];
     if (alertObj.src_ip || alertObj.dst_ip) {
-      metaParts.push(`${alertObj.src_ip || '-'} → ${alertObj.dst_ip || '-'}`);
+      metaChunks.push(`${renderIpHtml(alertObj.src_ip || '-')} → ${renderIpHtml(alertObj.dst_ip || '-')}`);
     }
     if (alertObj.protocol) {
-      metaParts.push(alertObj.protocol);
+      metaChunks.push(escapeHtml(alertObj.protocol));
     }
-    const metaHtml = metaParts.length > 0
-      ? `<div class="alert-meta">${escapeHtml(metaParts.join(' · '))}</div>`
+    const metaHtml = metaChunks.length > 0
+      ? `<div class="alert-meta">${metaChunks.join(' · ')}</div>`
       : '';
 
     const card = document.createElement('div');
@@ -917,6 +1569,7 @@
 
   function prependAlertToUI(alertObj) {
     state.alerts.push(alertObj);
+    state.totalAlerts = Math.max(state.totalAlerts + 1, state.alerts.length);
     if (state.alerts.length > MAX_UI_ALERTS) {
       state.alerts.shift();
     }
@@ -935,6 +1588,284 @@
     }
 
     updateStatsCards();
+  }
+
+  // =========================================================================
+  // OTURUM GEÇMİŞİ (SQLite — SALT OKUNUR İNCELEME)
+  // =========================================================================
+  function showHistoryListView() {
+    state.historyDetail = null;
+    if (el.historyDetailView) el.historyDetailView.classList.add('hidden');
+    if (el.historyListView) el.historyListView.classList.remove('hidden');
+  }
+
+  function renderHistoryList() {
+    if (!el.historyListView) return;
+    const sessions = state.historySessions || [];
+    if (sessions.length === 0) {
+      el.historyListView.innerHTML = `
+        <div class="empty-state">
+          Henüz kaydedilmiş oturum geçmişi yok. Canlı yakalamayı durdurduğunuzda, PCAP yüklediğinizde veya "Oturumu Kaydet" ile kayıt oluşur.
+        </div>
+      `;
+      return;
+    }
+
+    el.historyListView.innerHTML = sessions
+      .map((item) => {
+        const isPcap = item.source_type === 'pcap';
+        const badgeCls = isPcap ? 'source-badge source-pcap' : 'source-badge source-live';
+        const badgeText = isPcap ? 'PCAP' : 'CANLI';
+        const pktCount = Number(item.total_packets || 0).toLocaleString('tr-TR');
+        const alertCount = Number(item.alert_count || 0);
+        const alertCls = alertCount > 0 ? 'is-hot' : '';
+        return `
+          <div class="history-item" data-session-id="${escapeHtml(item.id)}">
+            <div class="history-main">
+              <div class="history-head-line">
+                <span class="${badgeCls}">${badgeText}</span>
+                <span class="history-source" title="${escapeHtml(item.source)}">${escapeHtml(item.source || 'Oturum')}</span>
+              </div>
+              <div class="history-meta">
+                <span>${escapeHtml(item.created_at || '-')}</span>
+                <span>${escapeHtml(pktCount)} paket</span>
+                <span class="${alertCls}">${escapeHtml(alertCount.toLocaleString('tr-TR'))} uyarı</span>
+              </div>
+            </div>
+            <div class="history-actions">
+              <button type="button" class="btn btn-xs history-view-btn" data-session-id="${escapeHtml(item.id)}">Görüntüle</button>
+              <button type="button" class="btn btn-xs btn-danger-xs history-delete-btn" data-session-id="${escapeHtml(item.id)}">Sil</button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  function renderHistoryDetail(session) {
+    if (!el.historyDetailView || !el.historyListView) return;
+    state.historyDetail = session;
+
+    const isPcap = session.source_type === 'pcap';
+    const badgeCls = isPcap ? 'source-badge source-pcap' : 'source-badge source-live';
+    const badgeText = isPcap ? 'PCAP' : 'CANLI';
+    const pktCount = Number(session.total_packets || 0).toLocaleString('tr-TR');
+    const alertCount = Number(session.alert_count || 0).toLocaleString('tr-TR');
+
+    // Protokol dağılımı
+    const protoEntries = Object.entries(session.protocol_counts || {})
+      .filter(([, count]) => Number(count) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]));
+    const protoTotal = protoEntries.reduce((sum, [, count]) => sum + Number(count), 0) || 1;
+    const protoListHtml =
+      protoEntries.length > 0
+        ? protoEntries
+            .map(([proto, count]) => {
+              const ratio = Number(count) / protoTotal;
+              const pctWidth = Math.max(2, Math.min(100, ratio * 100));
+              const color = protoColor(proto);
+              return `
+                <li class="stat-row">
+                  <span class="swatch" style="background:${color}" aria-hidden="true"></span>
+                  <div class="stat-name">
+                    <span class="${protoClass(proto)}">${escapeHtml(proto)}</span>
+                    <div class="bar mt-1" aria-hidden="true"><span style="width:${pctWidth.toFixed(1)}%;background:${color}"></span></div>
+                  </div>
+                  <span class="stat-num">${escapeHtml(Number(count).toLocaleString('tr-TR'))}</span>
+                  <span class="stat-pct">${escapeHtml(formatPercent(ratio))}</span>
+                </li>
+              `;
+            })
+            .join('')
+        : '<li class="list-empty">Kayıtlı protokol verisi yok.</li>';
+
+    // En çok konuşan IP'ler
+    const talkers = Array.isArray(session.top_talkers) ? session.top_talkers : [];
+    const talkerTotal = talkers.reduce((sum, item) => {
+      const cnt = Array.isArray(item) ? Number(item[1] || 0) : Number(item && item.packets ? item.packets : 0);
+      return sum + cnt;
+    }, 0) || 1;
+    const talkersListHtml =
+      talkers.length > 0
+        ? talkers
+            .slice(0, 10)
+            .map((item, idx) => {
+              const ip = Array.isArray(item) ? item[0] : (item && item.ip) || '-';
+              const cnt = Array.isArray(item) ? Number(item[1] || 0) : Number((item && item.packets) || 0);
+              const ratio = cnt / talkerTotal;
+              const pctWidth = Math.max(2, Math.min(100, ratio * 100));
+              return `
+                <li class="talker-row">
+                  <span class="talker-rank">${idx + 1}.</span>
+                  <div class="stat-name" title="${escapeHtml(ip)}">
+                    <div>${escapeHtml(ip)}</div>
+                    <div class="bar mt-1" aria-hidden="true"><span style="width:${pctWidth.toFixed(1)}%"></span></div>
+                  </div>
+                  <span class="stat-num">${escapeHtml(cnt.toLocaleString('tr-TR'))} pkt</span>
+                  <span class="stat-pct">${escapeHtml(formatPercent(ratio))}</span>
+                </li>
+              `;
+            })
+            .join('')
+        : '<li class="list-empty">Kayıtlı IP trafiği yok.</li>';
+
+    // IDS uyarıları (salt okunur)
+    const alerts = Array.isArray(session.alerts) ? session.alerts : [];
+    const sevLabels = { critical: 'KRİTİK', high: 'YÜKSEK', medium: 'ORTA' };
+    const alertsHtml =
+      alerts.length > 0
+        ? alerts
+            .map((a) => {
+              const sev = ['critical', 'high', 'medium'].includes(a.severity) ? a.severity : 'medium';
+              return `
+                <div class="alert-card alert-${sev}">
+                  <span class="sev-tag sev-${sev}">${sevLabels[sev]}</span>
+                  <div class="alert-main">
+                    <div class="alert-line">
+                      <span class="alert-title">${escapeHtml(a.title || 'IDS Uyarısı')}</span>
+                      <span class="alert-time">${escapeHtml(a.timestamp || '-')}</span>
+                    </div>
+                    <p class="alert-desc">${escapeHtml(a.description || '')}</p>
+                    <div class="alert-meta">${escapeHtml(a.src_ip || '-')} → ${escapeHtml(a.dst_ip || '-')} · ${escapeHtml(a.protocol || '-')}</div>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')
+        : '<div class="list-empty">Bu oturumda IDS uyarısı tetiklenmedi.</div>';
+
+    // AI özeti
+    const aiHtml = session.ai_summary
+      ? `<div class="md-content">${renderSafeMarkdown(session.ai_summary)}</div>`
+      : '<div class="list-empty">Bu oturum için kayıtlı AI özeti yok.</div>';
+
+    el.historyDetailView.innerHTML = `
+      <div class="history-detail-head">
+        <button id="historyBackBtn" type="button" class="btn btn-xs">← Listeye Dön</button>
+        <div class="history-detail-title">
+          <div class="history-head-line">
+            <span class="${badgeCls}">${badgeText}</span>
+            <span class="history-source">${escapeHtml(session.source || 'Oturum')}</span>
+          </div>
+          <div class="history-meta">
+            <span>Başlangıç: ${escapeHtml(session.created_at || '-')}</span>
+            <span>Bitiş: ${escapeHtml(session.ended_at || '-')}</span>
+            <span>${escapeHtml(pktCount)} paket</span>
+            <span class="${Number(session.alert_count || 0) > 0 ? 'is-hot' : ''}">${escapeHtml(alertCount)} uyarı</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="history-detail-grid">
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">Protokol Dağılımı</h3>
+            <span class="card-meta">adet · %</span>
+          </div>
+          <ul class="stat-list">${protoListHtml}</ul>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">En Çok Konuşan IP'ler</h3>
+            <span class="card-meta">ilk 10</span>
+          </div>
+          <ol class="stat-list">${talkersListHtml}</ol>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">IDS Güvenlik Uyarıları</h3>
+          <span class="card-meta">${escapeHtml(alerts.length.toLocaleString('tr-TR'))} kayıt</span>
+        </div>
+        <div class="history-detail-alerts">${alertsHtml}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">Son AI Özeti</h3>
+          <span class="card-meta">salt okunur</span>
+        </div>
+        <div class="history-detail-ai">${aiHtml}</div>
+      </div>
+    `;
+
+    const backBtn = el.historyDetailView.querySelector('#historyBackBtn');
+    if (backBtn) {
+      backBtn.addEventListener('click', showHistoryListView);
+    }
+
+    el.historyListView.classList.add('hidden');
+    el.historyDetailView.classList.remove('hidden');
+  }
+
+  async function loadHistorySessions() {
+    if (!el.historyListView) return;
+    state.historyLoading = true;
+    showHistoryListView();
+    try {
+      const res = await fetch('/api/history');
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok || !data.ok) {
+        showBanner(data.error || 'Oturum geçmişi yüklenemedi.', 'error');
+        return;
+      }
+      state.historySessions = Array.isArray(data.sessions) ? data.sessions : [];
+      renderHistoryList();
+    } catch (_) {
+      showBanner('Oturum geçmişine ulaşılamadı.', 'error');
+    } finally {
+      state.historyLoading = false;
+    }
+  }
+
+  async function saveCurrentSessionHistory() {
+    try {
+      const res = await fetch('/api/history/save', { method: 'POST' });
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok || !data.ok) {
+        showBanner(data.error || 'Oturum kaydedilemedi.', 'warning');
+        return;
+      }
+      showBanner('Mevcut oturum geçmişe kaydedildi.', 'success');
+      await loadHistorySessions();
+    } catch (_) {
+      showBanner('Oturum kaydedilirken bağlantı hatası oluştu.', 'error');
+    }
+  }
+
+  async function viewHistorySession(sessionId) {
+    try {
+      const res = await fetch(`/api/history/${encodeURIComponent(sessionId)}`);
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok || !data.ok || !data.session) {
+        showBanner(data.error || 'Oturum kaydı alınamadı.', 'error');
+        return;
+      }
+      renderHistoryDetail(data.session);
+    } catch (_) {
+      showBanner('Oturum detayı alınırken bağlantı hatası oluştu.', 'error');
+    }
+  }
+
+  async function deleteHistorySession(sessionId) {
+    if (!window.confirm('Bu oturum kaydı kalıcı olarak silinsin mi?')) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/history/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok || !data.ok) {
+        showBanner(data.error || 'Oturum kaydı silinemedi.', 'error');
+        return;
+      }
+      showBanner('Oturum kaydı silindi.', 'success');
+      await loadHistorySessions();
+    } catch (_) {
+      showBanner('Oturum silinirken bağlantı hatası oluştu.', 'error');
+    }
   }
 
   // =========================================================================
@@ -1013,6 +1944,141 @@
   }
 
   // =========================================================================
+  // IP TEHDİT İSTİHBARATI & GEOIP ÇEKMECESİ
+  // =========================================================================
+  let intelReturnFocus = null;
+  let intelRequestSeq = 0;
+
+  function renderIntelDrawerContent(data) {
+    if (!el.intelDrawerBody) return;
+
+    if (!data || !data.ok) {
+      el.intelDrawerBody.innerHTML = `
+        <div class="intel-error">${escapeHtml((data && data.error) || 'IP bilgisi alınamadı.')}</div>
+      `;
+      return;
+    }
+
+    if (data.scope === 'private') {
+      el.intelDrawerBody.innerHTML = `
+        <div class="intel-card">
+          <div class="kv-label">Kapsam</div>
+          <div class="kv-value">${escapeHtml(data.scope_label || 'Özel / Yerel Ağ')}</div>
+          <p class="intel-note">${escapeHtml(data.note || 'Bu IP adresi özel aralıkta olduğundan dış sorgu yapılmadı.')}</p>
+        </div>
+      `;
+      return;
+    }
+
+    const flag = countryCodeToFlag(data.countryCode);
+    const countryName = data.country || 'Bilinmiyor';
+    const countryCodeText = data.countryCode ? ` (${data.countryCode})` : '';
+    const locationStr = [data.city, data.regionName].filter(Boolean).join(', ') || '-';
+    const ispStr = data.isp || '-';
+    const asnOrg = [data.as, data.org].filter(Boolean).join(' · ') || '-';
+
+    let repHtml = '';
+    if (data.reputation && typeof data.reputation.abuseConfidenceScore === 'number') {
+      const score = data.reputation.abuseConfidenceScore;
+      const badgeCls = score >= 75 ? 'rep-high' : score >= 25 ? 'rep-med' : 'rep-low';
+      const reports = data.reputation.totalReports ?? 0;
+      const usage = data.reputation.usageType || '-';
+      const lastRep = data.reputation.lastReportedAt || 'Kayıt yok';
+      repHtml = `
+        <div class="intel-card">
+          <div class="kv-label">AbuseIPDB İtibar Skoru</div>
+          <span class="rep-badge ${badgeCls}">Risk Skoru: %${escapeHtml(score)}</span>
+          <dl class="kv-grid">
+            <div class="kv">
+              <dt>Toplam Rapor</dt>
+              <dd>${escapeHtml(reports)}</dd>
+            </div>
+            <div class="kv">
+              <dt>Kullanım Türü</dt>
+              <dd>${escapeHtml(usage)}</dd>
+            </div>
+          </dl>
+          <div class="intel-note">Son rapor: ${escapeHtml(lastRep)}</div>
+        </div>
+      `;
+    } else {
+      const note = data.reputation_note || 'AbuseIPDB anahtarı tanımlı değil';
+      repHtml = `
+        <div class="intel-card">
+          <div class="kv-label">AbuseIPDB İtibar</div>
+          <span class="rep-badge rep-none">${escapeHtml(note)}</span>
+        </div>
+      `;
+    }
+
+    const cacheTag = data.cached ? 'Önbellekten (1 sa TTL)' : 'Canlı sorgu (ip-api.com)';
+
+    el.intelDrawerBody.innerHTML = `
+      <div class="intel-card">
+        <div class="kv-label">Ülke / Konum</div>
+        <div class="intel-country">
+          ${flag ? `<span class="intel-flag" aria-hidden="true">${escapeHtml(flag)}</span>` : ''}
+          <span>${escapeHtml(countryName + countryCodeText)}</span>
+        </div>
+        <div class="intel-note">${escapeHtml(locationStr)}</div>
+      </div>
+
+      <dl class="kv-grid">
+        <div class="kv">
+          <dt>ISP</dt>
+          <dd>${escapeHtml(ispStr)}</dd>
+        </div>
+        <div class="kv">
+          <dt>ASN / Kurum</dt>
+          <dd>${escapeHtml(asnOrg)}</dd>
+        </div>
+      </dl>
+
+      ${repHtml}
+
+      <div class="intel-note">${escapeHtml(cacheTag)}</div>
+    `;
+  }
+
+  async function openIntelDrawer(ip) {
+    if (!el.intelDrawer || !ip) return;
+    const seq = ++intelRequestSeq;
+
+    const wasHidden = el.intelDrawer.classList.contains('hidden');
+    if (wasHidden) intelReturnFocus = document.activeElement;
+
+    el.intelDrawerIp.textContent = ip;
+    el.intelDrawerBody.innerHTML = `
+      <div class="msg-loading" aria-busy="true">
+        <div>${escapeHtml(ip)} için GeoIP ve tehdit istihbaratı sorgulanıyor...</div>
+        <div class="loading-bar" aria-hidden="true"><span></span></div>
+      </div>
+    `;
+    el.intelDrawer.classList.remove('hidden');
+    if (el.closeIntelDrawerBtn) el.closeIntelDrawerBtn.focus();
+
+    try {
+      const res = await fetch(`/api/intel/${encodeURIComponent(ip)}`);
+      const data = await res.json().catch(() => ({ ok: false, error: 'Sunucu yanıtı okunamadı.' }));
+      if (seq !== intelRequestSeq) return;
+      renderIntelDrawerContent(data);
+    } catch (_) {
+      if (seq !== intelRequestSeq) return;
+      renderIntelDrawerContent({ ok: false, error: 'İstihbarat servisine ulaşılamadı.' });
+    }
+  }
+
+  function closeIntelDrawer() {
+    if (!el.intelDrawer) return;
+    const wasOpen = !el.intelDrawer.classList.contains('hidden');
+    el.intelDrawer.classList.add('hidden');
+    if (wasOpen && intelReturnFocus && document.contains(intelReturnFocus)) {
+      intelReturnFocus.focus();
+    }
+    intelReturnFocus = null;
+  }
+
+  // =========================================================================
   // AI GÜVENLİK ANALİSTİ (ANALİZ KARTLARI & PAKET/UYARI AÇIKLAMA)
   // =========================================================================
   function ensureBootMessage() {
@@ -1034,10 +2100,18 @@
     el.chatMessages.appendChild(row);
   }
 
-  function appendChatMessage(role, content, isError = false, mode = state.aiMode, model = AI_MODEL_LABEL) {
+  function appendChatMessage(
+    role,
+    content,
+    isError = false,
+    mode = state.aiMode,
+    model = AI_MODEL_LABEL,
+    provider = state.aiProvider
+  ) {
     const entry = document.createElement('div');
     const stamp = escapeHtml(nowStamp());
     const modeLabel = escapeHtml(AI_MODE_LABELS[mode] || AI_MODE_LABELS.soc);
+    const providerLabel = provider === 'ollama' ? 'Ollama' : 'Gemini';
 
     if (role === 'user') {
       entry.className = 'msg-query';
@@ -1055,6 +2129,8 @@
           <span class="msg-who">HATA</span>
           <span aria-hidden="true">·</span>
           <span class="msg-time">${stamp}</span>
+          <span aria-hidden="true">·</span>
+          <span>${escapeHtml(providerLabel)}</span>
         </div>
         <div class="msg-error-text">${escapeHtml(content)}</div>
       `;
@@ -1066,7 +2142,7 @@
           <span aria-hidden="true">·</span>
           <span class="msg-time">${stamp}</span>
           <span aria-hidden="true">·</span>
-          <span>${escapeHtml(model)}</span>
+          <span>${escapeHtml(providerLabel)} / ${escapeHtml(model)}</span>
           <span class="mode-chip">${modeLabel}</span>
         </div>
         <div class="md-content">${renderSafeMarkdown(content)}</div>
@@ -1096,6 +2172,7 @@
     state.aiBusy = busy;
     el.chatSendBtn.disabled = busy;
     el.chatInput.disabled = busy;
+    if (el.aiProviderSelect) el.aiProviderSelect.disabled = busy;
     document.querySelectorAll('.quick-prompt-btn').forEach((btn) => {
       btn.disabled = busy;
     });
@@ -1109,7 +2186,11 @@
     el.chatInput.value = '';
     setAIBusy(true);
     const requestMode = state.aiMode;
-    const loadingEl = appendLoadingRow('Gemini analiz ediyor', requestMode);
+    const requestProvider = state.aiProvider;
+    const loadingEl = appendLoadingRow(
+      requestProvider === 'ollama' ? 'Ollama analiz ediyor' : 'Gemini analiz ediyor',
+      requestMode
+    );
 
     try {
       const res = await fetch('/api/ai/chat', {
@@ -1119,17 +2200,36 @@
           question,
           history: state.chatHistory.slice(-6),
           mode: requestMode,
+          provider: requestProvider,
         }),
       });
       const data = await res.json();
       loadingEl.remove();
 
+      const answeredProvider = data.provider || requestProvider;
       if (!data.ok) {
-        appendChatMessage('assistant', data.error || 'Yapay zeka yanıtı alınamadı.', true, requestMode);
+        appendChatMessage(
+          'assistant',
+          data.error || 'Yapay zeka yanıtı alınamadı.',
+          true,
+          requestMode,
+          data.model || AI_MODEL_LABEL,
+          answeredProvider
+        );
         if (data.code === 'MISSING_API_KEY') updateAIStatusBadge(false);
+        if (data.code === 'OLLAMA_UNAVAILABLE') {
+          state.ollamaAvailable = false;
+          updateAIStatusBadge();
+        }
       } else {
-        appendChatMessage('assistant', data.answer, false, requestMode, data.model || AI_MODEL_LABEL);
-        updateAIStatusBadge(true);
+        const defaultModel = answeredProvider === 'ollama' ? state.ollamaModel : AI_MODEL_LABEL;
+        appendChatMessage('assistant', data.answer, false, requestMode, data.model || defaultModel, answeredProvider);
+        if (answeredProvider === 'ollama') {
+          state.ollamaAvailable = true;
+          updateAIStatusBadge();
+        } else {
+          updateAIStatusBadge(true);
+        }
         state.chatHistory.push({ role: 'user', content: question });
         state.chatHistory.push({ role: 'assistant', content: data.answer });
         if (state.chatHistory.length > 12) {
@@ -1138,7 +2238,14 @@
       }
     } catch (_) {
       loadingEl.remove();
-      appendChatMessage('assistant', 'AI sunucu ucuna ulaşılamadı. Backend çalışıyor mu kontrol edin.', true, requestMode);
+      appendChatMessage(
+        'assistant',
+        'AI sunucu ucuna ulaşılamadı. Backend çalışıyor mu kontrol edin.',
+        true,
+        requestMode,
+        AI_MODEL_LABEL,
+        requestProvider
+      );
     } finally {
       setAIBusy(false);
       el.chatInput.focus();
@@ -1156,6 +2263,7 @@
     appendChatMessage('user', summaryPrompt);
     setAIBusy(true);
     const requestMode = state.aiMode;
+    const requestProvider = state.aiProvider;
     const loadingEl = appendLoadingRow(
       alertObj ? 'Güvenlik uyarısı inceleniyor' : 'Paket detayları yorumlanıyor',
       requestMode
@@ -1165,17 +2273,40 @@
       const res = await fetch('/api/ai/explain-packet', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ packet: packetObj, alert: alertObj, mode: requestMode }),
+        body: JSON.stringify({
+          packet: packetObj,
+          alert: alertObj,
+          mode: requestMode,
+          provider: requestProvider,
+        }),
       });
       const data = await res.json();
       loadingEl.remove();
 
+      const answeredProvider = data.provider || requestProvider;
       if (!data.ok) {
-        appendChatMessage('assistant', data.error || 'Paket analizi alınamadı.', true, requestMode);
+        appendChatMessage(
+          'assistant',
+          data.error || 'Paket analizi alınamadı.',
+          true,
+          requestMode,
+          data.model || AI_MODEL_LABEL,
+          answeredProvider
+        );
         if (data.code === 'MISSING_API_KEY') updateAIStatusBadge(false);
+        if (data.code === 'OLLAMA_UNAVAILABLE') {
+          state.ollamaAvailable = false;
+          updateAIStatusBadge();
+        }
       } else {
-        appendChatMessage('assistant', data.answer, false, requestMode, data.model || AI_MODEL_LABEL);
-        updateAIStatusBadge(true);
+        const defaultModel = answeredProvider === 'ollama' ? state.ollamaModel : AI_MODEL_LABEL;
+        appendChatMessage('assistant', data.answer, false, requestMode, data.model || defaultModel, answeredProvider);
+        if (answeredProvider === 'ollama') {
+          state.ollamaAvailable = true;
+          updateAIStatusBadge();
+        } else {
+          updateAIStatusBadge(true);
+        }
         state.chatHistory.push({ role: 'user', content: summaryPrompt });
         state.chatHistory.push({ role: 'assistant', content: data.answer });
         if (state.chatHistory.length > 12) {
@@ -1184,7 +2315,14 @@
       }
     } catch (_) {
       loadingEl.remove();
-      appendChatMessage('assistant', 'Paket açıklaması alınırken sunucu bağlantı hatası oluştu.', true, requestMode);
+      appendChatMessage(
+        'assistant',
+        'Paket açıklaması alınırken sunucu bağlantı hatası oluştu.',
+        true,
+        requestMode,
+        AI_MODEL_LABEL,
+        requestProvider
+      );
     } finally {
       setAIBusy(false);
     }
@@ -1193,6 +2331,48 @@
   // =========================================================================
   // WEBSOCKET CANLI VERİ AKIŞI
   // =========================================================================
+  function applySnapshot(msg, { isReload = false } = {}) {
+    const snapRunning = Boolean(msg.is_running);
+    state.isSniffing = state.userStopped && snapRunning ? false : snapRunning;
+    state.activeInterface = msg.interface || null;
+    state.activeInterfaceLabel = msg.interface_label || null;
+    state.sourceKind = msg.source_kind || null;
+    state.packets = Array.isArray(msg.packets) ? msg.packets.slice(-MAX_UI_PACKETS) : [];
+    state.alerts = Array.isArray(msg.alerts) ? msg.alerts.slice(-MAX_UI_ALERTS) : [];
+
+    if (msg.stats) {
+      state.totalPackets = msg.stats.total_packets || 0;
+      state.protocolCounts = msg.stats.protocol_counts || {};
+      state.totalAlerts = msg.stats.alert_count ?? state.alerts.length;
+      state.lastDns = msg.stats.last_dns || '-';
+      state.topTalkers = Array.isArray(msg.stats.top_talkers) ? msg.stats.top_talkers : null;
+    } else {
+      state.totalAlerts = state.alerts.length;
+      state.topTalkers = null;
+    }
+
+    // init snapshot'taki eski uyarılar okunmamış sayılmaz; yeni PCAP yüklemesinde okunmamış göster
+    state.unreadAlerts = isReload && state.activeTab !== 'alerts' ? state.totalAlerts : 0;
+    updateUnreadAlertsBadge();
+
+    if (state.sourceKind === 'pcap' && state.activeInterfaceLabel) {
+      syncSourceLabelOption('pcap', state.activeInterfaceLabel);
+    } else {
+      syncSourceLabelOption(state.sourceKind, null);
+      if (msg.interface && el.interfaceSelect.options.length > 0) {
+        el.interfaceSelect.value = msg.interface;
+      }
+    }
+
+    if (msg.ai_configured !== undefined) {
+      updateAIStatusBadge(msg.ai_configured);
+    }
+    updateConnectionUI();
+    renderPacketTable();
+    renderAlertsList();
+    updateStatsCards();
+  }
+
   function connectWebSocket() {
     if (state.reconnectTimer) {
       clearTimeout(state.reconnectTimer);
@@ -1219,28 +2399,12 @@
 
       switch (msg.type) {
         case 'init': {
-          const initRunning = Boolean(msg.is_running);
-          state.isSniffing = state.userStopped && initRunning ? false : initRunning;
-          state.activeInterface = msg.interface || null;
-          state.packets = Array.isArray(msg.packets) ? msg.packets.slice(-MAX_UI_PACKETS) : [];
-          state.alerts = Array.isArray(msg.alerts) ? msg.alerts.slice(-MAX_UI_ALERTS) : [];
-          // init snapshot'taki eski uyarılar okunmamış sayılmaz
-          state.unreadAlerts = 0;
-          updateUnreadAlertsBadge();
+          applySnapshot(msg, { isReload: false });
+          break;
+        }
 
-          if (msg.stats) {
-            state.totalPackets = msg.stats.total_packets || 0;
-            state.protocolCounts = msg.stats.protocol_counts || {};
-            state.lastDns = msg.stats.last_dns || '-';
-          }
-          if (msg.interface && el.interfaceSelect.options.length > 0) {
-            el.interfaceSelect.value = msg.interface;
-          }
-          updateAIStatusBadge(msg.ai_configured);
-          updateConnectionUI();
-          renderPacketTable();
-          renderAlertsList();
-          updateStatsCards();
+        case 'reload': {
+          applySnapshot(msg, { isReload: true });
           break;
         }
 
@@ -1250,8 +2414,12 @@
           if (msg.stats) {
             state.totalPackets = msg.stats.total_packets || state.totalPackets + 1;
             state.protocolCounts = msg.stats.protocol_counts || state.protocolCounts;
+            if (msg.stats.alert_count !== undefined) {
+              state.totalAlerts = msg.stats.alert_count;
+            }
             state.lastDns = msg.stats.last_dns || state.lastDns;
           }
+          state.topTalkers = null;
           if (msg.packet) {
             appendPacketToUI(msg.packet);
           }
@@ -1315,6 +2483,58 @@
     el.clearBtn.addEventListener('click', clearAllData);
     el.systemBannerClose.addEventListener('click', hideBanner);
 
+    // PCAP yükleme ve dışa aktarım
+    if (el.uploadPcapBtn && el.pcapFileInput) {
+      el.uploadPcapBtn.addEventListener('click', () => el.pcapFileInput.click());
+      el.pcapFileInput.addEventListener('change', (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        if (file) uploadPcapFile(file);
+      });
+    }
+    if (el.exportPcapBtn) {
+      el.exportPcapBtn.addEventListener('click', exportPcapFile);
+    }
+
+    // Export Report açılır menüsü
+    if (el.exportReportBtn && el.exportReportMenu) {
+      el.exportReportBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleReportMenu();
+      });
+      el.exportReportMenu.addEventListener('click', (ev) => {
+        const item = ev.target.closest('[data-report-format]');
+        if (!item) return;
+        exportSessionReport(item.dataset.reportFormat);
+      });
+      document.addEventListener('click', (ev) => {
+        if (el.reportDropdown && !el.reportDropdown.contains(ev.target)) {
+          closeReportMenu();
+        }
+      });
+    }
+
+    // Dış IP tıklama (trafik tablosu, IDS uyarıları, en çok konuşan IP'ler)
+    const handleIpIntelClick = (ev) => {
+      const btn = ev.target.closest('.ip-intel-btn');
+      if (!btn) return;
+      ev.stopPropagation();
+      const ip = btn.dataset.ip;
+      if (ip) openIntelDrawer(ip);
+    };
+    if (el.packetTableBody) el.packetTableBody.addEventListener('click', handleIpIntelClick);
+    if (el.alertsContainer) el.alertsContainer.addEventListener('click', handleIpIntelClick);
+    if (el.topTalkersList) el.topTalkersList.addEventListener('click', handleIpIntelClick);
+
+    // IP tehdit istihbaratı çekmecesi kapatma
+    if (el.closeIntelDrawerBtn) {
+      el.closeIntelDrawerBtn.addEventListener('click', closeIntelDrawer);
+    }
+    if (el.intelDrawer) {
+      el.intelDrawer.addEventListener('click', (ev) => {
+        if (ev.target === el.intelDrawer) closeIntelDrawer();
+      });
+    }
+
     // Sekme tıklama ve klavye gezintisi (Sol/Sağ/Home/End)
     if (el.mainTablist) {
       el.mainTablist.addEventListener('click', (ev) => {
@@ -1361,11 +2581,42 @@
       renderPacketTable();
     });
 
-    // IP / metin arama kutusu
+    // Yapılandırılmış paket filtre sorgu çubuğu (~150 ms debounce)
     el.searchInput.addEventListener('input', (ev) => {
-      state.searchQuery = ev.target.value.trim();
-      renderPacketTable();
+      const rawValue = ev.target.value;
+      if (queryDebounceTimer) {
+        clearTimeout(queryDebounceTimer);
+      }
+      queryDebounceTimer = setTimeout(() => {
+        queryDebounceTimer = null;
+        state.searchQuery = rawValue.trim();
+        const parsed = parseFilterQuery(state.searchQuery);
+        state.parsedFilter = state.searchQuery ? parsed : null;
+        updateQueryErrorUI(parsed.errors);
+        renderPacketTable();
+      }, QUERY_DEBOUNCE_MS);
     });
+
+    // Oturum geçmişi kontrolleri
+    if (el.saveHistoryBtn) {
+      el.saveHistoryBtn.addEventListener('click', saveCurrentSessionHistory);
+    }
+    if (el.refreshHistoryBtn) {
+      el.refreshHistoryBtn.addEventListener('click', loadHistorySessions);
+    }
+    if (el.historyListView) {
+      el.historyListView.addEventListener('click', (ev) => {
+        const viewBtn = ev.target.closest('.history-view-btn');
+        if (viewBtn && viewBtn.dataset.sessionId) {
+          viewHistorySession(viewBtn.dataset.sessionId);
+          return;
+        }
+        const delBtn = ev.target.closest('.history-delete-btn');
+        if (delBtn && delBtn.dataset.sessionId) {
+          deleteHistorySession(delBtn.dataset.sessionId);
+        }
+      });
+    }
 
     // Otomatik kaydırma anahtarı
     el.autoScrollToggle.addEventListener('change', (ev) => {
@@ -1378,6 +2629,13 @@
         const btn = ev.target.closest('.ai-mode-btn');
         if (!btn) return;
         setAIMode(btn.dataset.aiMode);
+      });
+    }
+
+    // AI sağlayıcı seçici (Gemini | Ollama)
+    if (el.aiProviderSelect) {
+      el.aiProviderSelect.addEventListener('change', (ev) => {
+        setAIProvider(ev.target.value);
       });
     }
 
@@ -1409,7 +2667,14 @@
       if (ev.target === el.packetModal) closePacketModal();
     });
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && !el.packetModal.classList.contains('hidden')) {
+      if (ev.key !== 'Escape') return;
+      if (el.exportReportMenu && !el.exportReportMenu.classList.contains('hidden')) {
+        closeReportMenu();
+      }
+      if (el.intelDrawer && !el.intelDrawer.classList.contains('hidden')) {
+        closeIntelDrawer();
+      }
+      if (!el.packetModal.classList.contains('hidden')) {
         closePacketModal();
       }
     });
@@ -1424,9 +2689,11 @@
     ensureBootMessage();
     initProtocolChart();
     updateAIModeUI();
+    updateAIProviderUI();
     updateUnreadAlertsBadge();
     bindEvents();
     loadInterfaces();
+    loadAIProviders();
     connectWebSocket();
   }
 

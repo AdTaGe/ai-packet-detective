@@ -19,10 +19,13 @@ venv/
 .venv/
 env/
 
-# Packet captures & logs (may contain private traffic)
+# Packet captures, local history DB & logs (may contain private traffic)
 *.pcap
 *.pcapng
 *.log
+data/
+*.db
+*.sqlite3
 
 # Temporary files
 *.tmp

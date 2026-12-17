@@ -18,13 +18,17 @@ Mimari Notu (Thread -> Asyncio Köprüsü):
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -36,7 +40,20 @@ STATIC_DIR = BASE_DIR / "static"
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 from backend.ai_analyzer import AIAnalyzer  # noqa: E402
+from backend.database import SessionHistoryDB  # noqa: E402
+from backend.filters import matches as packet_matches, parse_query  # noqa: E402
+from backend.notifier import WebhookNotifier  # noqa: E402
+from backend.pcap_handler import (  # noqa: E402
+    MAX_PCAP_BYTES,
+    PCAP_MEDIA_TYPE,
+    PcapError,
+    export_filename,
+    ingest_capture_bytes,
+    packets_to_pcap_bytes,
+    too_large_error,
+)
 from backend.sniffer import PacketSniffer, SnifferStartError  # noqa: E402
+from backend.threat_intel import ThreatIntelError, ThreatIntelService  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +94,12 @@ class ConnectionManager:
 ws_manager = ConnectionManager()
 sniffer = PacketSniffer(max_packets=500, max_alerts=200)
 ai_analyzer = AIAnalyzer()
+threat_intel = ThreatIntelService()
+history_db = SessionHistoryDB(lazy=True)
+notifier = WebhookNotifier()
+
+# Oturum raporu için en son başarılı AI analizini saklar
+_last_ai_analysis: dict[str, Any] | None = None
 
 _event_loop: asyncio.AbstractEventLoop | None = None
 _event_queue: asyncio.Queue[dict[str, Any]] | None = None
@@ -120,6 +143,9 @@ async def _broadcast_worker() -> None:
     while True:
         event = await _event_queue.get()
         try:
+            # Canlı IDS uyarıları için isteğe bağlı webhook bildirimi (bloklamadan)
+            if event.get("type") == "alert" and isinstance(event.get("alert"), dict):
+                notifier.notify(event["alert"], offline=False)
             await ws_manager.broadcast_json(event)
         finally:
             _event_queue.task_done()
@@ -213,6 +239,10 @@ class AIChatRequest(BaseModel):
         default="soc",
         description="Analiz modu: 'soc' (kısa uzman triyaj) veya 'egitim' (öğretici anlatım)",
     )
+    provider: Literal["gemini", "ollama"] = Field(
+        default="gemini",
+        description="Yapay zeka sağlayıcısı: 'gemini' (bulut) veya 'ollama' (yerel)",
+    )
 
 
 class AIExplainPacketRequest(BaseModel):
@@ -222,6 +252,194 @@ class AIExplainPacketRequest(BaseModel):
         default="soc",
         description="Analiz modu: 'soc' (kısa uzman triyaj) veya 'egitim' (öğretici anlatım)",
     )
+    provider: Literal["gemini", "ollama"] = Field(
+        default="gemini",
+        description="Yapay zeka sağlayıcısı: 'gemini' (bulut) veya 'ollama' (yerel)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Oturum Raporu Yardımcıları (JSON / CSV / Markdown)
+# ---------------------------------------------------------------------------
+NO_AI_ANALYSIS_TEXT = "Henüz AI analizi yok"
+
+
+def _record_last_ai_analysis(
+    result: dict[str, Any],
+    mode: str,
+    provider: str,
+    kind: str,
+) -> None:
+    """Başarılı AI yanıtını rapor dışa aktarımı için bellekte tutar."""
+    global _last_ai_analysis
+    if not result.get("ok") or not result.get("answer"):
+        return
+    _last_ai_analysis = {
+        "answer": str(result["answer"]),
+        "mode": mode,
+        "model": str(result.get("model") or ""),
+        "provider": str(result.get("provider") or provider),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "kind": kind,
+    }
+
+
+def _build_session_report() -> dict[str, Any]:
+    """Sniffer istatistikleri, tüm uyarılar ve son AI analizinden yapısal rapor üretir."""
+    raw = sniffer.get_report_data()
+    total_packets = int(raw["total_packets"])
+    proto_counts: dict[str, int] = raw["protocol_counts"]
+    proto_total = sum(proto_counts.values()) or total_packets or 1
+
+    protocol_breakdown = [
+        {
+            "protocol": proto,
+            "count": count,
+            "percent": round((count / proto_total) * 100.0, 2) if proto_counts else 0.0,
+        }
+        for proto, count in sorted(proto_counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
+
+    top_talkers = [
+        {"ip": ip, "packets": count}
+        for ip, count in raw["top_talkers"]
+    ]
+
+    latest_ai = (
+        dict(_last_ai_analysis)
+        if _last_ai_analysis is not None
+        else {
+            "answer": NO_AI_ANALYSIS_TEXT,
+            "mode": None,
+            "model": None,
+            "provider": None,
+            "timestamp": None,
+        }
+    )
+
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": raw["source_label"] or "Belirtilmedi",
+        "source_kind": raw["source_kind"] or "none",
+        "total_packets": total_packets,
+        "total_alerts": int(raw["alert_total"]),
+        "protocol_breakdown": protocol_breakdown,
+        "top_talkers": top_talkers,
+        "alerts": raw["alerts"],
+        "latest_ai_analysis": latest_ai,
+    }
+
+
+def _render_report_csv(report: dict[str, Any]) -> str:
+    """Raporu `csv` modülü ile tek düz tablo (section,key,value,extra) olarak yazar."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["section", "key", "value", "extra"])
+
+    writer.writerow(["meta", "generated_at", report["generated_at"], ""])
+    writer.writerow(["meta", "source", report["source"], report["source_kind"]])
+    writer.writerow(["meta", "total_packets", report["total_packets"], ""])
+    writer.writerow(["meta", "total_alerts", report["total_alerts"], ""])
+
+    for item in report["protocol_breakdown"]:
+        writer.writerow(["protocol", item["protocol"], item["count"], f"{item['percent']:.2f}%"])
+
+    for rank, talker in enumerate(report["top_talkers"], start=1):
+        writer.writerow(["top_talker", talker["ip"], talker["packets"], f"rank={rank}"])
+
+    for alert in report["alerts"]:
+        key = f"{alert.get('timestamp', '')} [{alert.get('severity', '')}] {alert.get('title', '')}"
+        flow = f"{alert.get('src_ip', '-')} -> {alert.get('dst_ip', '-')}"
+        writer.writerow(["alert", key, flow, alert.get("description", "")])
+
+    ai_info = report["latest_ai_analysis"]
+    if ai_info.get("timestamp"):
+        meta_str = f"{ai_info.get('provider') or ''}/{ai_info.get('model') or ''} ({ai_info.get('mode') or ''}) @ {ai_info['timestamp']}"
+        writer.writerow(["ai_analysis", meta_str, ai_info.get("answer", ""), ""])
+    else:
+        writer.writerow(["ai_analysis", "status", NO_AI_ANALYSIS_TEXT, ""])
+
+    return buf.getvalue()
+
+
+def _md_cell(value: Any) -> str:
+    """Markdown tablo hücrelerindeki dikey çizgi (`|`) ve satır sonlarını güvenli biçimde kaçar."""
+    text = "-" if value is None or value == "" else str(value)
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _render_report_markdown(report: dict[str, Any]) -> str:
+    """Oturum raporunu okunabilir Markdown başlık ve tablolarına dönüştürür."""
+    lines: list[str] = [
+        "# AI Paket Dedektifi — Oturum Raporu",
+        "",
+        "## Özet",
+        "",
+        "| Alan | Değer |",
+        "| --- | --- |",
+        f"| Oluşturulma Zamanı | {_md_cell(report['generated_at'])} |",
+        f"| Kaynak | {_md_cell(report['source'])} |",
+        f"| Toplam Paket | {_md_cell(report['total_packets'])} |",
+        f"| Toplam IDS Uyarısı | {_md_cell(report['total_alerts'])} |",
+        "",
+        "## Protokol Dağılımı",
+        "",
+    ]
+
+    if report["protocol_breakdown"]:
+        lines.extend(["| Protokol | Paket Sayısı | Oran (%) |", "| --- | ---: | ---: |"])
+        for item in report["protocol_breakdown"]:
+            lines.append(
+                f"| {_md_cell(item['protocol'])} | {item['count']} | {item['percent']:.2f}% |"
+            )
+    else:
+        lines.append("_Henüz protokol verisi yok._")
+
+    lines.extend(["", "## En Çok Konuşan IP'ler (İlk 10)", ""])
+    if report["top_talkers"]:
+        lines.extend(["| Sıra | IP Adresi | Paket Sayısı |", "| ---: | --- | ---: |"])
+        for rank, talker in enumerate(report["top_talkers"], start=1):
+            lines.append(f"| {rank} | {_md_cell(talker['ip'])} | {talker['packets']} |")
+    else:
+        lines.append("_Henüz IP trafiği yok._")
+
+    lines.extend(["", "## IDS Güvenlik Uyarıları", ""])
+    if report["alerts"]:
+        lines.extend(
+            [
+                "| Zaman | Önem | Başlık | Kaynak | Hedef | Açıklama |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for alert in report["alerts"]:
+            lines.append(
+                f"| {_md_cell(alert.get('timestamp'))} "
+                f"| {_md_cell(alert.get('severity'))} "
+                f"| {_md_cell(alert.get('title'))} "
+                f"| {_md_cell(alert.get('src_ip'))} "
+                f"| {_md_cell(alert.get('dst_ip'))} "
+                f"| {_md_cell(alert.get('description'))} |"
+            )
+    else:
+        lines.append("_Bu oturumda IDS uyarısı tetiklenmedi._")
+
+    lines.extend(["", "## Son AI Analizi", ""])
+    ai_info = report["latest_ai_analysis"]
+    if ai_info.get("timestamp"):
+        lines.extend(
+            [
+                f"- **Sağlayıcı / Model:** {_md_cell(ai_info.get('provider'))} / {_md_cell(ai_info.get('model'))}",
+                f"- **Mod:** {_md_cell(ai_info.get('mode'))}",
+                f"- **Zaman:** {_md_cell(ai_info.get('timestamp'))}",
+                "",
+                str(ai_info.get("answer", "")),
+            ]
+        )
+    else:
+        lines.append(NO_AI_ANALYSIS_TEXT)
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -237,14 +455,24 @@ async def serve_dashboard() -> FileResponse:
 async def get_interfaces() -> dict[str, Any]:
     """Sistemdeki ağ arayüzlerini okunabilir isimleriyle ve güncel durumla döner."""
     interfaces = await asyncio.to_thread(sniffer.list_interfaces)
+    _, ollama_model = ai_analyzer.get_ollama_config()
     return {
         "ok": True,
         "interfaces": interfaces,
         "is_running": sniffer.is_running,
         "active_interface": sniffer.active_interface,
         "active_interface_label": sniffer.active_interface_label,
+        "source_kind": sniffer.source_kind,
         "ai_configured": ai_analyzer.is_configured(),
+        "ollama_model": ollama_model,
     }
+
+
+@app.get("/api/ai/providers")
+async def get_ai_providers() -> dict[str, Any]:
+    """Gemini yapılandırma durumu ve yerel Ollama model/erişilebilirlik bilgisini döner."""
+    info = await ai_analyzer.get_providers_info(probe_ollama=True)
+    return {"ok": True, **info}
 
 
 @app.post("/api/sniffer/start")
@@ -268,17 +496,52 @@ async def start_sniffer(payload: StartSnifferRequest) -> JSONResponse:
         )
 
 
+def _save_current_session_to_history(source_type_override: str | None = None) -> int | None:
+    """Mevcut sniffer oturumunun özetini SQLite geçmiş veritabanına kaydeder."""
+    raw = sniffer.get_report_data()
+    total_packets = int(raw["total_packets"])
+    if total_packets <= 0:
+        return None
+
+    source_type = source_type_override or (
+        raw["source_kind"] if raw["source_kind"] in ("live", "pcap") else "live"
+    )
+    source = raw["source_label"] or ("Canlı Yakalama" if source_type == "live" else "PCAP")
+    top_talkers = [{"ip": ip, "packets": count} for ip, count in raw["top_talkers"]]
+    ai_summary = _last_ai_analysis["answer"] if _last_ai_analysis is not None else None
+    ended_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    created_at = raw.get("started_at") or ended_at
+
+    return history_db.save_session(
+        created_at=created_at,
+        ended_at=ended_at,
+        source=source,
+        source_type=source_type,
+        total_packets=total_packets,
+        protocol_counts=raw["protocol_counts"],
+        alert_count=int(raw["alert_total"]),
+        alerts=raw["alerts"],
+        top_talkers=top_talkers,
+        ai_summary=ai_summary,
+    )
+
+
 @app.post("/api/sniffer/stop")
 async def stop_sniffer() -> dict[str, Any]:
-    """Aktif paket yakalamayı güvenli şekilde durdurur."""
+    """Aktif paket yakalamayı güvenli şekilde durdurur ve >0 paket varsa oturumu geçmişe kaydeder."""
     result = await asyncio.to_thread(sniffer.stop)
-    return {"ok": True, **result}
+    saved_session_id: int | None = None
+    if result.get("was_running"):
+        saved_session_id = await asyncio.to_thread(_save_current_session_to_history, "live")
+    return {"ok": True, "saved_session_id": saved_session_id, **result}
 
 
 @app.post("/api/sniffer/clear")
 async def clear_sniffer_data() -> dict[str, Any]:
-    """Backend ring buffer'ını, alarmları ve sayaçları sıfırlar."""
+    """Backend ring buffer'ını, alarmları, sayaçları ve son AI rapor özetini sıfırlar."""
+    global _last_ai_analysis
     sniffer.clear()
+    _last_ai_analysis = None
     await ws_manager.broadcast_json({"type": "cleared"})
     return {"ok": True, "message": "Trafik kayıtları ve güvenlik uyarıları temizlendi."}
 
@@ -289,31 +552,291 @@ async def get_stats() -> dict[str, Any]:
     return {"ok": True, "summary": sniffer.get_traffic_summary()}
 
 
+@app.get("/api/packets")
+async def get_filtered_packets(
+    q: str = Query(
+        default="",
+        description="Paket filtre sorgusu (ör. proto:dns ip:192.0.2.0/24 port:53 alert:true)",
+    ),
+    limit: int = Query(default=500, ge=1, le=2000, description="Döndürülecek en fazla paket sayısı"),
+) -> JSONResponse:
+    """Hafızadaki paket tamponunu yapılandırılmış sorgu diliyle sunucu tarafında filtreler."""
+    flt = parse_query(q)
+    if not flt.is_valid:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "query": q,
+                "packets": [],
+                "total": 0,
+                "matched": 0,
+                "errors": flt.errors,
+            },
+        )
+
+    buffered = sniffer.get_packets()
+    matched = [pkt for pkt in buffered if packet_matches(pkt, flt)]
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "query": q,
+            "packets": matched[-limit:],
+            "total": len(buffered),
+            "matched": len(matched),
+            "errors": [],
+        },
+    )
+
+
+@app.post("/api/history/save")
+async def save_history_session() -> JSONResponse:
+    """Mevcut oturum özetini manuel olarak SQLite oturum geçmişine kaydeder."""
+    raw = sniffer.get_report_data()
+    if int(raw["total_packets"]) <= 0:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": "Kaydedilecek yakalanmış paket yok. Önce canlı yakalama başlatın veya bir PCAP dosyası yükleyin.",
+            },
+        )
+
+    session_id = await asyncio.to_thread(_save_current_session_to_history)
+    if session_id is None:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "Oturum kaydedilemedi."},
+        )
+    record = await asyncio.to_thread(history_db.get_session, session_id)
+    return JSONResponse(status_code=200, content={"ok": True, "id": session_id, "session": record})
+
+
+@app.get("/api/history")
+async def list_history_sessions(
+    limit: int = Query(default=100, ge=1, le=500, description="Listelenecek en fazla oturum sayısı"),
+) -> dict[str, Any]:
+    """Kaydedilmiş oturumları en yeniden en eskiye hafif özet olarak listeler."""
+    sessions = await asyncio.to_thread(history_db.list_sessions, limit)
+    return {"ok": True, "sessions": sessions}
+
+
+@app.get("/api/history/{session_id}")
+async def get_history_session(session_id: int) -> JSONResponse:
+    """Seçilen oturumun tam özet kaydını (protokoller, konuşanlar, uyarılar, AI özeti) döner."""
+    record = await asyncio.to_thread(history_db.get_session, session_id)
+    if record is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Oturum kaydı bulunamadı."},
+        )
+    return JSONResponse(status_code=200, content={"ok": True, "session": record})
+
+
+@app.delete("/api/history/{session_id}")
+async def delete_history_session(session_id: int) -> JSONResponse:
+    """Seçilen oturum kaydını SQLite geçmişinden siler."""
+    deleted = await asyncio.to_thread(history_db.delete_session, session_id)
+    if not deleted:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Silinecek oturum kaydı bulunamadı."},
+        )
+    return JSONResponse(status_code=200, content={"ok": True, "deleted_id": session_id})
+
+
+@app.post("/api/pcap/upload")
+async def upload_pcap(
+    request: Request,
+    filename: str | None = Query(default=None, description="Yüklenen .pcap / .pcapng dosya adı"),
+) -> JSONResponse:
+    """
+    Çevrimdışı PCAP / PCAPNG dosyasını ham istek gövdesi (application/octet-stream)
+    olarak alır, canlı trafikle aynı ayrıştırıcı + IDS motorundan geçirir ve
+    bağlı tüm WebSocket istemcilerine anlık görüntüyü yayınlar.
+    """
+    global _last_ai_analysis
+
+    if sniffer.is_running:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": "Canlı paket yakalama aktifken PCAP dosyası yüklenemez. Lütfen önce yakalamayı durdurun.",
+            },
+        )
+    if sniffer.is_ingesting:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": "Başka bir PCAP dosyası şu anda işleniyor. Lütfen bitmesini bekleyin.",
+            },
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_PCAP_BYTES:
+                err = too_large_error()
+                return JSONResponse(status_code=err.status_code, content={"ok": False, "error": err.message})
+        except ValueError:
+            pass
+
+    # Gövdeyi parça parça oku; 50 MB sınırı aşılırsa belleği doldurmadan 413 dön
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        chunks.extend(chunk)
+        if len(chunks) > MAX_PCAP_BYTES:
+            err = too_large_error()
+            return JSONResponse(status_code=err.status_code, content={"ok": False, "error": err.message})
+
+    try:
+        result = await asyncio.to_thread(ingest_capture_bytes, sniffer, bytes(chunks), filename)
+    except PcapError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"ok": False, "error": exc.message})
+    except SnifferStartError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"ok": False, "error": exc.message})
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "error": "PCAP dosyası işlenirken beklenmeyen bir hata oluştu."},
+        )
+
+    _last_ai_analysis = None
+    saved_session_id = await asyncio.to_thread(_save_current_session_to_history, "pcap")
+    snapshot = sniffer.get_snapshot(packet_limit=500, alert_limit=200)
+    await ws_manager.broadcast_json(
+        {
+            "type": "reload",
+            "ai_configured": ai_analyzer.is_configured(),
+            **snapshot,
+        }
+    )
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "packets_total": result["packets_total"],
+            "packets_parsed": result["packets_parsed"],
+            "alerts": result["alerts"],
+            "source_label": result["source_label"],
+            "truncated": result.get("truncated", False),
+            "saved_session_id": saved_session_id,
+        },
+    )
+
+
+@app.get("/api/pcap/export")
+async def export_pcap() -> Response:
+    """Mevcut oturumdaki ham Scapy paketlerini .pcap dosyası olarak indirir."""
+    raw_packets = sniffer.get_raw_packets()
+    try:
+        pcap_bytes = await asyncio.to_thread(packets_to_pcap_bytes, raw_packets)
+    except PcapError as exc:
+        return JSONResponse(status_code=exc.status_code, content={"ok": False, "error": exc.message})
+
+    return Response(
+        content=pcap_bytes,
+        media_type=PCAP_MEDIA_TYPE,
+        headers={"Content-Disposition": f"attachment; filename={export_filename()}"},
+    )
+
+
+@app.get("/api/intel/{ip}")
+async def get_ip_intel(ip: str) -> JSONResponse:
+    """Tıklanan IP adresi için GeoIP (ip-api.com) ve isteğe bağlı AbuseIPDB itibar bilgisi döner."""
+    try:
+        data = await threat_intel.lookup(ip)
+        return JSONResponse(status_code=200, content=data)
+    except ThreatIntelError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "code": exc.code, "error": exc.message},
+        )
+    except Exception:
+        return JSONResponse(
+            status_code=500,
+            content={"ok": False, "code": "INTEL_ERROR", "error": "IP istihbarat sorgusu sırasında beklenmeyen bir hata oluştu."},
+        )
+
+
+@app.get("/api/report")
+async def export_report(
+    format: str = Query(default="json", description="Rapor biçimi: json | csv | md"),
+) -> Response:
+    """Mevcut oturumun özet raporunu JSON, CSV veya Markdown dosyası olarak indirir."""
+    fmt = (format or "").strip().lower()
+    if fmt not in ("json", "csv", "md"):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "error": "Geçersiz rapor biçimi. Desteklenen biçimler: json, csv, md.",
+            },
+        )
+
+    report = _build_session_report()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    if fmt == "json":
+        content = json.dumps(report, ensure_ascii=False, indent=2)
+        return Response(
+            content=content.encode("utf-8"),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename=ai-packet-detective-report-{stamp}.json"},
+        )
+
+    if fmt == "csv":
+        content = _render_report_csv(report)
+        return Response(
+            content=content.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename=ai-packet-detective-report-{stamp}.csv"},
+        )
+
+    content = _render_report_markdown(report)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=ai-packet-detective-report-{stamp}.md"},
+    )
+
+
 @app.post("/api/ai/chat")
 async def ai_chat(payload: AIChatRequest) -> dict[str, Any]:
     """
     Kullanıcının sorusunu + hafızadaki son 500 paketin istatistiksel özetini
-    Gemini modeline (gemini-2.5-pro, yoğunlukta 2.5-flash ve yedekler) gönderir. API anahtarı eksikse veya 429 alınırsa
-    uygulama çökmeden anlaşılır Türkçe hata döner.
+    seçilen sağlayıcıya (Gemini veya yerel Ollama) gönderir.
     """
     summary = sniffer.get_traffic_summary()
     history_dicts = [m.model_dump() for m in payload.history]
-    return await ai_analyzer.chat(
+    result = await ai_analyzer.chat(
         question=payload.question,
         traffic_summary=summary,
         history=history_dicts,
         mode=payload.mode,
+        provider=payload.provider,
     )
+    _record_last_ai_analysis(result, mode=payload.mode, provider=payload.provider, kind="chat")
+    return result
 
 
 @app.post("/api/ai/explain-packet")
 async def ai_explain_packet(payload: AIExplainPacketRequest) -> dict[str, Any]:
-    """Seçilen tekil paketi (ve varsa tetiklediği uyarıyı) Gemini ile açıklar."""
-    return await ai_analyzer.explain_packet(
+    """Seçilen tekil paketi (ve varsa tetiklediği uyarıyı) seçilen AI sağlayıcısı ile açıklar."""
+    result = await ai_analyzer.explain_packet(
         packet=payload.packet,
         alert=payload.alert,
         mode=payload.mode,
+        provider=payload.provider,
     )
+    _record_last_ai_analysis(result, mode=payload.mode, provider=payload.provider, kind="explain-packet")
+    return result
 
 
 # ---------------------------------------------------------------------------
