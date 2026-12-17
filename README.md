@@ -22,7 +22,10 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
 ## Features
 
 - **Live capture & offline PCAP forensics:** Scapy sniffer in a background thread with instant, non-blocking stop/start; virtual Windows sub-drivers (WFP, QoS, WAN Miniport, Teredo, Bluetooth, etc.) are filtered from the adapter list. You can also upload `.pcap` / `.pcapng` captures (up to 50 MB) for offline analysis through the exact same parser and IDS pipeline, and export the active session back to `.pcap`.
-- **Protocol decoding & TLS SNI:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines, ICMP types, a safe 200-character plaintext payload preview, and passive **TLS ClientHello SNI** extraction (no TLS decryption; reads the first TCP segment only — a ClientHello split across TCP segments is not reassembled). Discovered hostnames are cached per IP in a bounded LRU map (2,048 entries) and shown alongside subsequent packets to/from that host, and are searchable via the query bar.
+- **Protocol decoding, TLS SNI & JA3:** source/destination IP:port, TCP flags (SYN, SYN-ACK, ACK, PSH, FIN, RST), DNS queries, HTTP request lines, ICMP types, a safe 200-character plaintext payload preview, passive **TLS ClientHello SNI** extraction, and **JA3** client fingerprinting (GREASE values stripped, searchable in the query bar, classified per session as `blocklisted` / `rare` / `common`). Discovered hostnames are cached per IP in a bounded LRU map (2,048 entries) and shown alongside subsequent packets to/from that host, and are searchable via the query bar.
+- **HTTP/1.x file carving & SHA-256:** reassembles plaintext HTTP/1.x server responses by TCP sequence number (`Content-Length`, `Transfer-Encoding: chunked`, or EOF on FIN/RST, keep-alive, bounded gzip/deflate decompression), detects MIME by magic bytes, hashes with SHA-256, and lists carved files live in the **Çıkarılan Dosyalar** tab.
+- **Zeek-style connection summary:** the **Bağlantı Özeti** tab aggregates the entire session (TCP, UDP, ICMP, ARP and other protocols, up to 20,000 flows) with per-direction packet/byte counters, simplified Zeek `conn_state` codes, high-outbound highlighting, sorting, search, and click-to-filter into the packet table.
+- **External custom IDS rules (`rules.yaml`):** configure port, CIDR, plaintext substring, regex rules and a `ja3_blocklist` in YAML with strict validation (`yaml.safe_load`) and thread-safe hot reload from the IDS tab (`POST /api/rules/reload`).
 - **Packet inspector & Follow Stream:** click any packet row (or press Enter) to open a right-side inspector drawer with collapsible OSI layer breakdowns (Ethernet, ARP, IPv4/IPv6, TCP, UDP, ICMP, DNS, TLS SNI, Payload) and a Wireshark-style Hex + ASCII dump (up to 4,096 bytes), while keeping the one-click AI explain action. For TCP and UDP packets, **Konuşmayı Takip Et (Follow Stream)** reconstructs the bidirectional conversation (client amber, server cyan, skipping exact TCP retransmissions, capped at 256 KB) from packets still present in the 500-packet ring buffer.
 - **Live traffic timeline:** the **Protokol Dağılımı & Grafikler** tab includes a **Trafik Zaman Çizelgesi** line chart plotting session-wide packets/sec (amber) with an optional bytes/sec (cyan) overlay on a second axis, auto-aggregating spans longer than 600 s into wider per-second buckets.
 - **On-demand reverse DNS (PTR):** `GET /api/rdns/{ip}` (and the optional **Sorgula** button inside the IP threat-intel drawer) performs a manual reverse-DNS lookup via your system resolver (`socket.gethostbyaddr`, 2 s timeout, 1 h cache, global IPs only — never runs automatically per packet).
@@ -32,7 +35,8 @@ AI Packet Detective captures packets from your Wi-Fi or Ethernet adapter in real
   | Cleartext credentials | `password`, `user`, `login`, `token`, `auth` in HTTP (port 80) payloads | High |
   | SYN port scan | One source hits more than 15 distinct ports with SYN within 5 s | Critical |
   | ARP spoofing | The same IP is announced from different MAC addresses | Critical |
-  | Risky ports | Telnet (23), FTP (21), common reverse-shell/IRC ports (4444, 1337, 6667) | Medium |
+  | Risky ports (`rules.yaml`) | Telnet (23), FTP (21), common reverse-shell/IRC ports (4444, 1337, 6667) — shipped in `rules.yaml` | Medium |
+  | JA3 blocklist (`rules.yaml`) | TLS ClientHello JA3 MD5 hash listed under `ja3_blocklist` | High |
   | ICMP sweep / flood | One source sends ICMP echo requests to > 10 distinct hosts in 10 s (sweep) or > 50 echo requests to one host in 5 s (flood); echo replies ignored | High |
   | DNS tunneling indicator | DNS query with any label > 40 chars, full qname > 100 chars, or longest label (>= 20 chars) Shannon entropy > 4.0 bits/char (reverse `.in-addr.arpa` / `.ip6.arpa` lookups skipped) | Medium |
 - **IP threat intel & GeoIP drawer:** click any external IP in the traffic feed or IDS alerts to inspect country/flag, city/region, ISP, ASN/org and optional AbuseIPDB reputation score in a right-side drawer (results cached in memory for 1 hour). Private, loopback, link-local, multicast, reserved and documentation IPs never leave your machine. GeoIP lookups send the clicked IP to `ip-api.com` over plain HTTP and only happen on click.
@@ -69,18 +73,23 @@ flowchart LR
 
 | Path | Role |
 |---|---|
-| `backend/main.py` | FastAPI app: REST endpoints, packet inspection/stream/timeline/rDNS APIs, packet filtering, session history API, report export, WebSocket broadcaster, webhook hook |
-| `backend/sniffer.py` | Interface discovery, Scapy capture thread, shared live/offline packet parser (SNI, LRU hostname map, per-second timeline buckets, `has_alert`/`alert_ids`), traffic summary |
-| `backend/parser.py` | Pure stateless packet parser: hand-written TLS ClientHello SNI extractor, OSI layer dissector, Hex + ASCII dumper, TCP/UDP Follow Stream reconstructor |
-| `backend/filters.py` | Pure packet query parser (`parse_query`, `matches`) supporting `proto:`, `ip:` (CIDR), `port:`, `alert:` and free text (including SNI & hostnames) |
+| `backend/main.py` | FastAPI app: REST endpoints, packet inspection/stream/timeline/rDNS APIs, carved files download, connection flows, custom rules reload, packet filtering, session history API, report export, WebSocket broadcaster, webhook hook |
+| `backend/sniffer.py` | Interface discovery, Scapy capture thread, shared live/offline packet parser (SNI, JA3, LRU hostname map, per-second timeline buckets, `has_alert`/`alert_ids`), wiring for IDS, custom rules, file carver and flow table |
+| `backend/parser.py` | Pure stateless packet parser: hand-written TLS ClientHello SNI extractor, OSI layer dissector (with JA3), Hex + ASCII dumper, TCP/UDP Follow Stream reconstructor |
+| `backend/carver.py` | HTTP/1.x file carver with TCP sequence reassembly, chunked/gzip decoding, magic-byte MIME detection, SHA-256 hashing and per-session `<id>.bin` storage (`data/extracted/`) |
+| `backend/ja3.py` | Hand-written TLS ClientHello parser, RFC 8701 GREASE filter and JA3 string/MD5 fingerprint generator |
+| `backend/flows.py` | Bounded (20,000) Zeek `conn.log`-style connection summary table with simplified TCP `conn_state` tracking |
+| `backend/rule_loader.py` | Strict `yaml.safe_load` loader, validator and thread-safe hot-reloading `RuleEngine` for `rules.yaml` |
+| `rules.yaml` | External custom IDS rules (ships with the 5 risky-port rules, 2 disabled examples and an empty `ja3_blocklist`) |
+| `backend/filters.py` | Pure packet query parser (`parse_query`, `matches`) supporting `proto:`, `ip:` (CIDR), `port:`, `alert:` and free text (including SNI, hostnames & JA3) |
 | `backend/database.py` | Local SQLite session history store (`data/history.db`) with parameterized queries and thread lock |
 | `backend/notifier.py` | Optional rate-limited Discord/Slack/generic JSON webhook notifier for High/Critical live alerts |
 | `backend/pcap_handler.py` | Offline `.pcap`/`.pcapng` validation, streaming ingestion and `.pcap` export |
 | `backend/threat_intel.py` | On-demand GeoIP (`ip-api.com`, plain HTTP), optional AbuseIPDB lookup, and on-demand reverse DNS (`socket.gethostbyaddr`) with 1 h TTL caches |
-| `backend/anomaly_detector.py` | Rule-based IDS engine (6 rules) with wall-clock / capture-time sliding windows and cooldowns |
+| `backend/anomaly_detector.py` | Stateful rule-based IDS engine (5 built-in rules) with wall-clock / capture-time sliding windows and cooldowns |
 | `backend/ai_analyzer.py` | Gemini client (retry/fallback) and local Ollama client with shared SOC/Education prompts |
 | `static/` | Single-page cockpit (`index.html`, `app.js`, `style.css`, `logo.png`) |
-| `tests/` | Offline `pytest` suite (`test_ids_rules.py`, `test_filters.py`, `test_database.py`, `test_pcap_handler.py`, `test_notifier.py`, `test_ai_fallback.py`, `test_parser.py`, `test_stream.py`, `test_toolkit.py`) and live-server script (`live_endpoints.py`) |
+| `tests/` | Offline `pytest` suite (`test_ids_rules.py`, `test_filters.py`, `test_database.py`, `test_pcap_handler.py`, `test_notifier.py`, `test_ai_fallback.py`, `test_parser.py`, `test_stream.py`, `test_carver.py`, `test_ja3.py`, `test_flows.py`, `test_rule_loader.py`, `test_toolkit.py`) and live-server script (`live_endpoints.py`) |
 
 ### API
 
@@ -97,6 +106,11 @@ flowchart LR
 | `GET` | `/api/packets` | Filter buffered packets (`?q=<query>&limit=500`); returns `400` with `errors` for invalid queries |
 | `GET` | `/api/packets/{id}/inspect` | OSI layer breakdown, Hex + ASCII dump (up to 4 KB) and stream availability for a buffered packet (`404` if evicted) |
 | `GET` | `/api/packets/{id}/stream` | Follow Stream reconstruction for a buffered TCP/UDP conversation (256 KB cap; `404` if evicted, `400` if non-TCP/UDP) |
+| `GET` | `/api/files` | List carved HTTP/1.x files for the active session (newest first), skipped count and total bytes |
+| `GET` | `/api/files/{id}/download` | Download a carved file by 16-hex ID (`application/octet-stream`, `Content-Disposition: attachment`, `nosniff`, `Content-Security-Policy: sandbox`) |
+| `GET` | `/api/flows` | Zeek-style connection summary (`?sort=bytes\|packets\|duration\|start&limit=200&q=`, limit capped at 1000) |
+| `GET` | `/api/rules` | Summary of loaded external `rules.yaml` rules, `ja3_blocklist` count and validation errors |
+| `POST` | `/api/rules/reload` | Hot-reload `rules.yaml` (or `RULES_FILE`) thread-safely and return updated rule summary/errors |
 | `POST` | `/api/history/save` | Manually save the current session summary to SQLite history |
 | `GET` | `/api/history` | List saved session summaries (newest first, lightweight metadata) |
 | `GET` | `/api/history/{id}` | Get full stored session summary (protocols, top talkers, alerts, AI summary) |
@@ -148,6 +162,7 @@ Available settings in `.env.example`:
 - `OLLAMA_URL`: local Ollama endpoint (default `http://localhost:11434`).
 - `OLLAMA_MODEL`: local Ollama model name (default `llama3.2`).
 - `ALERT_WEBHOOK_URL`: optional `http://` or `https://` webhook URL (Discord, Slack or generic JSON) for High/Critical live IDS alerts.
+- `RULES_FILE`: optional path to a custom YAML rules file (defaults to `<project root>/rules.yaml`).
 
 The `.env` file is git-ignored. Never commit it. Without a Gemini key, capture, offline PCAP analysis, IDS, GeoIP and Ollama still work.
 
@@ -199,6 +214,72 @@ Session summaries are stored locally in an SQLite database at **`data/history.db
 - **Manual save:** click **Oturumu Kaydet** in the **Geçmiş** tab (or call `POST /api/history/save`).
 - **Stored fields:** timestamps, source label + `live`/`pcap` type, total packet count, protocol counts, top talkers, up to 200 IDS alerts and the latest successful AI analysis answer (if any).
 - **Read-only view:** clicking **Görüntüle** in the **Geçmiş** tab inspects the saved summary without touching or replacing your active packet buffer.
+
+## HTTP file carving
+
+The **Çıkarılan Dosyalar** tab (`backend/carver.py`) extracts files transferred over plaintext **HTTP/1.x** responses on any TCP port during both live capture and offline PCAP analysis.
+
+- **Supported:** TCP sequence-number reassembly (out-of-order segments and exact retransmission deduplication), `Content-Length`, `Transfer-Encoding: chunked`, EOF-delimited responses (flushed on FIN/RST), HTTP keep-alive (multiple responses per connection), bounded `Content-Encoding: gzip` / `deflate` decompression (zip-bomb safe), magic-byte MIME sniffing (PNG, JPEG, GIF, PDF, ZIP, GZIP, 7z, RAR, PE, ELF), SHA-256 hashing and `Content-Disposition`/URI filename sanitization.
+- **Not supported:** HTTP/2, encrypted HTTPS/TLS, HTTP request bodies (uploads), and extreme out-of-window TCP reordering beyond the per-flow cap.
+- **Storage & limits:** carved files are stored as `data/extracted/<random-16-hex-id>.bin` (packet-supplied names are never used on disk) and are **wiped automatically** whenever you clear the session or upload a new PCAP. Caps: 20 MB per file, 16 KB HTTP headers, 64 concurrent connections (120 s idle timeout by capture time), 500 files / 500 MB per session.
+- **Safety note:** **treat every carved file as untrusted.** Never open or execute carved binaries (PE/ELF executables are highlighted with a red badge, archives with an amber badge). Downloads are served with `Content-Type: application/octet-stream`, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` so carved HTML/SVG never renders on the dashboard origin.
+
+## TLS JA3 fingerprinting
+
+`backend/ja3.py` computes passive **JA3** fingerprints from complete TLS `ClientHello` packets (`SSLVersion,Ciphers,Extensions,EllipticCurves,EllipticCurvePointFormats` joined by `-`, hashed with MD5).
+
+- **GREASE handling:** RFC 8701 GREASE values (`0x0a0a`, `0x1a1a`, …, `0xfafa`) are stripped from ciphers, extensions and supported groups before hashing.
+- **Session classification & search:** JA3 hashes are searchable via the query bar and shown in the packet inspector's **TLS** layer as `Engelli listede` (in `ja3_blocklist` — also raises a `ja3_blocklist` High IDS alert), `Nadir` (seen from 1 client IP and ≤ 2 times in the session) or `Yaygın`.
+- **Caveats:** requires the complete ClientHello in a single TCP segment (split ClientHellos return no JA3). Modern Chrome/Chromium browsers randomize TLS extension order across connections, so their JA3 hash varies (JA4 is not implemented).
+
+## Connection summary (Bağlantı Özeti)
+
+The **Bağlantı Özeti** tab (`backend/flows.py`) aggregates every packet in the session (TCP, UDP, ICMP, ARP and other protocols, up to 20,000 flows) in a Zeek `conn.log`-style table. Clicking any row switches to the packet table and pre-fills `ip:<orig> ip:<resp>` (+ `port:<resp_p>` for TCP/UDP). Flows with outbound volume `≥ 1 MB` and `≥ 10×` inbound volume are flagged with an amber **Yüksek giden** chip.
+
+| `conn_state` | Meaning |
+|---|---|
+| `S0` | TCP SYN seen from originator, no reply from responder |
+| `REJ` | Connection attempt rejected (SYN answered with RST) |
+| `S1` | Connection established (SYN + SYN-ACK seen), not yet closed |
+| `SF` | Normal establishment and graceful close (FIN seen from both sides) |
+| `RSTO` | Connection reset (RST) by originator |
+| `RSTR` | Connection reset (RST) by responder |
+| `OTH` | Mid-stream capture or other TCP state without initial SYN |
+| `-` | Connectionless protocol (UDP, ICMP, ARP, other) |
+
+## Custom IDS rules (`rules.yaml`)
+
+Static signature rules and the JA3 blocklist live in **`rules.yaml`** at the repository root (override the path with the `RULES_FILE` environment variable). The shipped file includes the five risky-port rules (ports 21, 23, 1337, 4444, 6667), two disabled example rules and an empty `ja3_blocklist`. Use the **Kuralları Yeniden Yükle** button in the **IDS Uyarıları** tab (or `POST /api/rules/reload`) to hot-reload changes without restarting the server.
+
+| Field | Required | Description |
+|---|---|---|
+| `id` | Yes | Unique rule ID matching `[A-Za-z0-9_-]{1,64}` |
+| `name` | Yes | Alert title shown in the dashboard and reports |
+| `severity` | Yes | `low`, `medium`, `high` or `critical` (lowercase) |
+| `enabled` | No | `true` (default) or `false` |
+| `protocol` | No | `any` (default), `tcp`, `udp`, `icmp`, `dns`, `http`, `https`, `arp` |
+| `port`, `src_port`, `dst_port` | No* | Integer or list of integers (`0`–`65535`); `port` matches either side |
+| `ip`, `src_ip`, `dst_ip` | No* | IPv4/IPv6 address or CIDR (e.g. `192.0.2.0/24`); `ip` matches either side |
+| `payload_contains` | No* | Case-insensitive substring matched against the first 4,096 bytes of transport payload |
+| `payload_regex` | No* | Pre-compiled Python regex matched against the first 4,096 bytes decoded as `latin-1` |
+| `description` | No | Optional template; only `{src_ip}`, `{dst_ip}`, `{src_port}`, `{dst_port}`, `{protocol}` are substituted |
+| `cooldown_seconds` | No | Per `(rule id, src_ip, dst_ip)` cooldown in seconds (default `60`) |
+
+<sub>*All conditions in a rule are ANDed; every rule must define at least one condition besides `protocol`. Files are capped at 1 MB and loaded strictly with `yaml.safe_load`. Invalid rules are skipped and reported in the UI without crashing.</sub>
+
+```yaml
+rules:
+  - id: RISKY-PORT-23
+    name: "Orta Risk: Telnet (Şifresiz Uzak Erişim)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 23
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} üzerinde Telnet trafiği."
+    cooldown_seconds: 60
+
+ja3_blocklist: []
+```
 
 ## Webhook alerting
 

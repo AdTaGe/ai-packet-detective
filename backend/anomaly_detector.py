@@ -7,9 +7,10 @@ Bilgisayar Ağları ve Siber Güvenlik Notu:
        (port taraması, şifresiz parola iletimi, bilinen zararlı portlar vb.) arar.
     2) Anomali/Davranış Tabanlı: Normal ağ davranışından sapmaları tespit eder.
 
-Bu modül, yakalanan her paketi 6 temel güvenlik kuralından geçirir ve aynı
-uyarının arayüzü kilitleyecek şekilde sürekli tekrarlanmasını (alert fatigue /
+Bu modül, yakalanan her paketi 5 durumlu (stateful) / yerleşik güvenlik kuralından geçirir
+ve aynı uyarının arayüzü kilitleyecek şekilde sürekli tekrarlanmasını (alert fatigue /
 uyarı spam'i) engellemek için kısa süreli bastırma (cooldown) uygular.
+Statik port / imza kuralları harici `rules.yaml` ve `backend/rule_loader.py` ile işletilir.
 
 Zaman Notu:
     Canlı yakalamada kayan pencereler (SYN 5 sn vb.) duvar saatine (monotonic)
@@ -30,7 +31,7 @@ from typing import Any
 
 
 class AnomalyDetector:
-    """Yakalanan ağ paketleri üzerinde 6 temel güvenlik kuralını işleten motor."""
+    """Yakalanan ağ paketleri üzerinde yerleşik güvenlik kurallarını işleten motor."""
 
     # Kural 1: Şifresiz HTTP trafiğinde hassas bilgi sızıntısını gösteren anahtar kelimeler.
     # Regex ile kelime sınırlarına/yaygın form alanlarına bakarak yanlış pozitifleri azaltıyoruz.
@@ -47,16 +48,7 @@ class AnomalyDetector:
     # Kural 3: ARP tablosunda IP -> MAC değişimini takip etme süresi (saniye)
     ARP_WINDOW_SECONDS: float = 120.0
 
-    # Kural 4: Güvensiz (şifresiz eski protokoller) ve bilinen zararlı/ters kabuk portları
-    RISKY_PORTS: dict[int, str] = {
-        21: "FTP (Şifresiz Dosya Transferi)",
-        23: "Telnet (Şifresiz Uzak Erişim)",
-        1337: "Yaygın Arka Kapı / Elite Portu (1337)",
-        4444: "Metasploit / Ters Kabuk (Reverse Shell) Portu (4444)",
-        6667: "IRC / Botnet Komuta-Kontrol (C2) Portu (6667)",
-    }
-
-    # Kural 5: ICMP Sweep (ağ keşfi) ve ICMP Flood eşikleri (yalnızca Echo Request / type 8)
+    # Kural 4: ICMP Sweep (ağ keşfi) ve ICMP Flood eşikleri (yalnızca Echo Request / type 8)
     # Sweep: aynı kaynak 10 sn içinde 10'dan fazla FARKLI hedefe ping atarsa (ör. nmap -sn)
     ICMP_SWEEP_WINDOW_SECONDS: float = 10.0
     ICMP_SWEEP_HOST_THRESHOLD: int = 10
@@ -162,15 +154,10 @@ class AnomalyDetector:
             if alert:
                 alerts.append(alert)
 
-            # --- KURAL 4: Şüpheli / Bilinen Riskli Port Kullanımı ---
-            alert = self._check_risky_ports(packet, now)
-            if alert:
-                alerts.append(alert)
-
-            # --- KURAL 5: ICMP Sweep (Ağ Keşfi) / ICMP Flood ---
+            # --- KURAL 4: ICMP Sweep (Ağ Keşfi) / ICMP Flood ---
             alerts.extend(self._check_icmp_activity(packet, now))
 
-            # --- KURAL 6: Şüpheli DNS (Olası Tünelleme) ---
+            # --- KURAL 5: Şüpheli DNS (Olası Tünelleme) ---
             alert = self._check_dns_tunneling(packet, now)
             if alert:
                 alerts.append(alert)
@@ -187,6 +174,24 @@ class AnomalyDetector:
             return False
         self._cooldowns[key] = now
         return True
+
+    def build_alert(
+        self,
+        rule_id: str,
+        severity: str,
+        title: str,
+        description: str,
+        packet: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Dış kural motoru ve JA3 engelleme uyarıları için thread-safe uyarı üretici."""
+        with self._lock:
+            return self._build_alert(
+                rule_id=rule_id,
+                severity=severity,
+                title=title,
+                description=description,
+                packet=packet,
+            )
 
     def _build_alert(
         self,
@@ -221,7 +226,7 @@ class AnomalyDetector:
             "id": self._alert_counter,
             "timestamp": packet.get("timestamp") or datetime.now().strftime("%H:%M:%S.%f")[:-3],
             "rule_id": rule_id,
-            "severity": severity,  # "critical" | "high" | "medium"
+            "severity": severity,  # "critical" | "high" | "medium" | "low"
             "title": title,
             "description": description,
             "src_ip": packet.get("src_ip", "-"),
@@ -362,41 +367,6 @@ class AnomalyDetector:
             )
 
         return None
-
-    def _check_risky_ports(self, packet: dict[str, Any], now: float) -> dict[str, Any] | None:
-        """
-        Kural 4: Güvensiz eski protokoller (Telnet 23, FTP 21) veya zararlı yazılımların
-        sık kullandığı ters kabuk / C2 portlarına (4444, 1337, 6667) yapılan bağlantılar.
-        """
-        dst_port = packet.get("dst_port")
-        src_port = packet.get("src_port")
-
-        matched_port: int | None = None
-        if isinstance(dst_port, int) and dst_port in self.RISKY_PORTS:
-            matched_port = dst_port
-        elif isinstance(src_port, int) and src_port in self.RISKY_PORTS:
-            matched_port = src_port
-
-        if matched_port is None:
-            return None
-
-        src_ip = packet.get("src_ip", "?")
-        dst_ip = packet.get("dst_ip", "?")
-        cooldown_key = ("risky_port", src_ip, dst_ip, matched_port)
-        if not self._can_alert(cooldown_key, now):
-            return None
-
-        port_meaning = self.RISKY_PORTS[matched_port]
-        return self._build_alert(
-            rule_id="risky_port",
-            severity="medium",
-            title="Orta Risk: Güvensiz veya Şüpheli Port Trafiği",
-            description=(
-                f"{src_ip} <-> {dst_ip} arasında riskli port {matched_port} tespit edildi: "
-                f"{port_meaning}. Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
-            ),
-            packet=packet,
-        )
 
     def _check_icmp_activity(self, packet: dict[str, Any], now: float) -> list[dict[str, Any]]:
         """

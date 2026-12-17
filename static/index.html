@@ -289,11 +289,11 @@
     }
     .tab {
       position: relative;
-      display: inline-flex; align-items: center; gap: 8px;
-      padding: 0 12px;
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 0 10px;
       background: transparent; border: 0; border-radius: 4px 4px 0 0;
-      color: #94A3B8; font-size: 13px; font-weight: 500;
-      cursor: pointer; white-space: nowrap;
+      color: #94A3B8; font-size: 12.5px; font-weight: 500;
+      cursor: pointer; white-space: nowrap; flex: none;
     }
     .tab:hover { color: #E2E8F0; background: rgba(24, 32, 49, 0.6); }
     .tab[aria-selected="true"] { color: #E2E8F0; }
@@ -446,6 +446,7 @@
     .alert-critical { border-left-color: #EF4444; }
     .alert-high { border-left-color: #F97316; }
     .alert-medium { border-left-color: #F59E0B; }
+    .alert-low { border-left-color: #38BDF8; }
     .alert-main { flex: 1 1 auto; min-width: 0; }
     .alert-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .sev-tag {
@@ -456,6 +457,96 @@
     .sev-critical { color: #FCA5A5; border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.1); }
     .sev-high { color: #FDBA74; border-color: rgba(249, 115, 22, 0.5); background: rgba(249, 115, 22, 0.1); }
     .sev-medium { color: #FCD34D; border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.1); }
+    .sev-low { color: #7DD3FC; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.1); }
+
+    /* Özel kurallar şeridi (IDS sekmesi) */
+    .rules-bar {
+      flex: none; display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px;
+      padding: 6px 12px; border-bottom: 1px solid #1E293B;
+      background: #0F131B; font-size: 12px; color: #94A3B8;
+    }
+    .rules-bar-left { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .rules-summary {
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11.5px; color: #E2E8F0;
+    }
+    .rules-summary .has-err { color: #FCA5A5; }
+    .rules-errors-details {
+      flex: none; border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.08); color: #FCA5A5; font-size: 11.5px;
+    }
+    .rules-errors-details summary {
+      padding: 5px 12px; cursor: pointer; font-weight: 500; user-select: none;
+    }
+    .rules-errors-list {
+      margin: 0; padding: 0 12px 8px 28px;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; line-height: 1.5; color: #FECACA;
+    }
+
+    /* Bağlantı Özeti ve Çıkarılan Dosyalar tabloları */
+    .data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+    .data-table thead th {
+      position: sticky; top: 0; z-index: 2;
+      padding: 8px 10px; background: #0F131B;
+      border-bottom: 1px solid #1E293B;
+      color: #7C8BA1; text-align: left; white-space: nowrap;
+      font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+    }
+    .data-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.6);
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      color: #E2E8F0; vertical-align: middle; white-space: nowrap;
+    }
+    .data-table td.table-empty {
+      padding: 44px 16px; text-align: center; white-space: normal;
+      color: #7C8BA1; font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif; font-size: 12.5px;
+    }
+    .sort-btn {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 0; border: 0; background: transparent;
+      color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit;
+      cursor: pointer;
+    }
+    .sort-btn:hover { color: #E2E8F0; }
+    .sort-btn.is-sorted { color: #F59E0B; }
+    .flow-row { cursor: pointer; }
+    .flow-row:hover td { background: #182031; }
+    .flow-row:focus-visible { outline: 2px solid #F59E0B; outline-offset: -2px; }
+    .flow-row:focus-visible td { background: #182031; }
+    /* 1440 px'te tüm sütunlar sığsın: proto/servis çipleri tek satır, alan adı kırpılır */
+    #panelFlows .data-table td,
+    #panelFlows .data-table thead th { padding-left: 8px; padding-right: 8px; }
+    #panelFlows .cell-stack { display: inline-flex; flex-wrap: nowrap; gap: 4px; }
+    #panelFlows td.col-info { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+    .chip {
+      display: inline-flex; align-items: center;
+      padding: 1px 6px; border-radius: 4px; border: 1px solid #334155;
+      background: #0F131B; color: #94A3B8;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; line-height: 1.4; white-space: nowrap;
+    }
+    .chip-red { color: #FCA5A5; border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.12); }
+    .chip-amber { color: #FCD34D; border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.12); }
+    .chip-muted { color: #7C8BA1; border-color: #1E293B; background: #0F131B; }
+    .chip-ok { color: #6EE7B7; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.1); }
+    .cell-stack { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .file-name { color: #E2E8F0; font-weight: 500; max-width: 240px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: middle; }
+    .file-actions { display: inline-flex; align-items: center; gap: 6px; }
+    .file-actions a.btn { text-decoration: none; }
+    .ja3-note {
+      padding: 6px 10px; border-top: 1px solid rgba(30, 41, 59, 0.6);
+      font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+      font-size: 11px; color: #7C8BA1; line-height: 1.45;
+    }
+    .ja3-mono-wrap {
+      word-break: break-all; white-space: pre-wrap;
+      font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+      font-size: 11px; color: #CBD5E1;
+    }
     .alert-title { flex: 1 1 auto; min-width: 0; font-size: 13px; font-weight: 600; color: #E2E8F0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .alert-time { flex: none; font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-size: 11px; color: #7C8BA1; }
     .alert-desc { margin-top: 4px; color: #94A3B8; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -1004,11 +1095,18 @@
             aria-selected="true" aria-controls="panelTraffic" tabindex="0">Canlı Paket Akışı</button>
           <button id="tabBtnAlerts" type="button" class="tab" role="tab" data-tab="alerts"
             aria-selected="false" aria-controls="panelAlerts" tabindex="-1">
-            IDS Güvenlik Uyarıları
+            IDS Uyarıları
             <span id="alertsUnreadBadge" class="tab-count" hidden aria-label="okunmamış uyarı">0</span>
           </button>
+          <button id="tabBtnFlows" type="button" class="tab" role="tab" data-tab="flows"
+            aria-selected="false" aria-controls="panelFlows" tabindex="-1">Bağlantı Özeti</button>
+          <button id="tabBtnFiles" type="button" class="tab" role="tab" data-tab="files"
+            aria-selected="false" aria-controls="panelFiles" tabindex="-1">
+            Çıkarılan Dosyalar
+            <span id="filesCountBadge" class="tag" hidden>0</span>
+          </button>
           <button id="tabBtnCharts" type="button" class="tab" role="tab" data-tab="charts"
-            aria-selected="false" aria-controls="panelCharts" tabindex="-1">Protokol Dağılımı &amp; Grafikler</button>
+            aria-selected="false" aria-controls="panelCharts" tabindex="-1">Grafikler</button>
           <button id="tabBtnHistory" type="button" class="tab" role="tab" data-tab="history"
             aria-selected="false" aria-controls="panelHistory" tabindex="-1">Geçmiş</button>
         </div>
@@ -1083,10 +1181,87 @@
         <div id="panelAlerts" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnAlerts" tabindex="-1" hidden>
           <div class="subbar">
             <span>Kural seti:</span>
-            <span class="subbar-meta">Şifresiz HTTP · SYN Tarama · ARP Spoofing · Riskli Port · ICMP Sweep/Flood · DNS Tünelleme</span>
+            <span class="subbar-meta">Şifresiz HTTP · SYN Tarama · ARP Spoofing · ICMP Sweep/Flood · DNS Tünelleme · JA3 · rules.yaml</span>
           </div>
+          <div class="rules-bar">
+            <div class="rules-bar-left">
+              <span id="rulesSummaryText" class="rules-summary">Özel kurallar: 0 aktif · 0 hata</span>
+            </div>
+            <button id="reloadRulesBtn" type="button" class="btn btn-xs">Kuralları Yeniden Yükle</button>
+          </div>
+          <details id="rulesErrorsDetails" class="rules-errors-details hidden">
+            <summary id="rulesErrorsSummary">Kural doğrulama hataları</summary>
+            <ul id="rulesErrorsList" class="rules-errors-list"></ul>
+          </details>
           <div id="alertsContainer" class="alerts-list" aria-live="polite">
             <div id="alertsEmpty" class="empty-state">Henüz anomali veya güvenlik uyarısı tetiklenmedi.</div>
+          </div>
+        </div>
+
+        <!-- Sekme: Bağlantı Özeti (Zeek conn.log tarzı) -->
+        <div id="panelFlows" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnFlows" tabindex="-1" hidden>
+          <div class="toolbar">
+            <div class="search">
+              <svg class="search-icon" width="12" height="12" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path stroke-linecap="round" d="M21 21l-5.2-5.2M17 10.5a6.5 6.5 0 11-13 0 6.5 6.5 0 0113 0z" />
+              </svg>
+              <label for="flowsSearchInput" class="sr-only">Bağlantı ara</label>
+              <input id="flowsSearchInput" type="text" class="input" placeholder="IP, port, protokol, servis veya alan adı ara..." autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="toolbar-spacer"></div>
+            <span id="flowsCountBadge" class="tag">0 akış</span>
+            <button id="refreshFlowsBtn" type="button" class="btn btn-xs">Yenile</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col"><button type="button" class="sort-btn" data-flow-sort="start">Başlangıç</button></th>
+                  <th scope="col">Proto / Servis</th>
+                  <th scope="col">Kaynak → Hedef</th>
+                  <th scope="col">Alan Adı</th>
+                  <th scope="col" class="t-right"><button type="button" class="sort-btn" data-flow-sort="duration">Süre</button></th>
+                  <th scope="col" class="t-right"><button type="button" class="sort-btn is-sorted" data-flow-sort="bytes">Giden / Gelen ↓</button></th>
+                  <th scope="col" class="t-right"><button type="button" class="sort-btn" data-flow-sort="packets">Paket</button></th>
+                  <th scope="col">Durum</th>
+                  <th scope="col" class="t-right">Uyarı</th>
+                </tr>
+              </thead>
+              <tbody id="flowsTableBody">
+                <tr>
+                  <td colspan="9" class="table-empty">Henüz bağlantı özeti yok. Canlı yakalama başlatın veya bir PCAP yükleyin.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Sekme: Çıkarılan Dosyalar (HTTP File Carving) -->
+        <div id="panelFiles" class="tabpanel" role="tabpanel" aria-labelledby="tabBtnFiles" tabindex="-1" hidden>
+          <div class="subbar history-bar">
+            <span id="filesSummaryMeta">Şifresiz HTTP/1.x dosyaları · <span class="subbar-meta">oturum temizlendiğinde silinir</span></span>
+            <div class="history-bar-actions">
+              <button id="refreshFilesBtn" type="button" class="btn btn-xs">Yenile</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Zaman</th>
+                  <th scope="col">Dosya Adı / MIME</th>
+                  <th scope="col">Sunucu → İstemci</th>
+                  <th scope="col" class="t-right">Boyut</th>
+                  <th scope="col">SHA-256</th>
+                  <th scope="col" class="t-right">İşlemler</th>
+                </tr>
+              </thead>
+              <tbody id="filesTableBody">
+                <tr>
+                  <td colspan="6" class="table-empty">Henüz çıkarılan dosya yok — şifresiz HTTP üzerinden aktarılan dosyalar burada görünür.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
 

@@ -58,7 +58,7 @@
     aiMode: loadSavedAIMode(), // 'soc' | 'egitim'
     aiProvider: loadSavedAIProvider(), // 'gemini' | 'ollama'
 
-    activeTab: 'traffic', // 'traffic' | 'alerts' | 'charts' | 'history'
+    activeTab: 'traffic', // 'traffic' | 'alerts' | 'flows' | 'files' | 'charts' | 'history'
     unreadAlerts: 0,
 
     packets: [],        // Yakalanan son 500 paket
@@ -73,6 +73,18 @@
     searchQuery: '',
     parsedFilter: null,
     autoScroll: true,
+
+    flows: [],
+    flowsTotal: 0,
+    flowsSort: 'bytes', // 'bytes' | 'packets' | 'duration' | 'start'
+    flowsQuery: '',
+    flowsTimer: null,
+
+    carvedFiles: [],
+    carvedSkipped: 0,
+    carvedTotalBytes: 0,
+
+    rulesStatus: null,
 
     historySessions: [],
     historyDetail: null,
@@ -126,6 +138,15 @@
     return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
   }
 
+  function formatHumanBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
   // =========================================================================
   // DOM REFERANSLARI
   // =========================================================================
@@ -158,13 +179,33 @@
     mainTablist: document.getElementById('mainTablist'),
     tabBtnTraffic: document.getElementById('tabBtnTraffic'),
     tabBtnAlerts: document.getElementById('tabBtnAlerts'),
+    tabBtnFlows: document.getElementById('tabBtnFlows'),
+    tabBtnFiles: document.getElementById('tabBtnFiles'),
     tabBtnCharts: document.getElementById('tabBtnCharts'),
     tabBtnHistory: document.getElementById('tabBtnHistory'),
     alertsUnreadBadge: document.getElementById('alertsUnreadBadge'),
+    filesCountBadge: document.getElementById('filesCountBadge'),
     panelTraffic: document.getElementById('panelTraffic'),
     panelAlerts: document.getElementById('panelAlerts'),
+    panelFlows: document.getElementById('panelFlows'),
+    panelFiles: document.getElementById('panelFiles'),
     panelCharts: document.getElementById('panelCharts'),
     panelHistory: document.getElementById('panelHistory'),
+
+    rulesSummaryText: document.getElementById('rulesSummaryText'),
+    reloadRulesBtn: document.getElementById('reloadRulesBtn'),
+    rulesErrorsDetails: document.getElementById('rulesErrorsDetails'),
+    rulesErrorsSummary: document.getElementById('rulesErrorsSummary'),
+    rulesErrorsList: document.getElementById('rulesErrorsList'),
+
+    flowsSearchInput: document.getElementById('flowsSearchInput'),
+    flowsCountBadge: document.getElementById('flowsCountBadge'),
+    refreshFlowsBtn: document.getElementById('refreshFlowsBtn'),
+    flowsTableBody: document.getElementById('flowsTableBody'),
+
+    filesSummaryMeta: document.getElementById('filesSummaryMeta'),
+    refreshFilesBtn: document.getElementById('refreshFilesBtn'),
+    filesTableBody: document.getElementById('filesTableBody'),
 
     protocolPills: document.getElementById('protocolPills'),
     searchInput: document.getElementById('searchInput'),
@@ -391,6 +432,8 @@
   const TABS = [
     { key: 'traffic', btn: el.tabBtnTraffic, panel: el.panelTraffic },
     { key: 'alerts', btn: el.tabBtnAlerts, panel: el.panelAlerts },
+    { key: 'flows', btn: el.tabBtnFlows, panel: el.panelFlows },
+    { key: 'files', btn: el.tabBtnFiles, panel: el.panelFiles },
     { key: 'charts', btn: el.tabBtnCharts, panel: el.panelCharts },
     { key: 'history', btn: el.tabBtnHistory, panel: el.panelHistory },
   ];
@@ -428,6 +471,11 @@
     if (target.key === 'alerts') {
       state.unreadAlerts = 0;
       updateUnreadAlertsBadge();
+      loadRulesStatus();
+    } else if (target.key === 'flows') {
+      fetchFlows();
+    } else if (target.key === 'files') {
+      fetchFiles();
     } else if (target.key === 'charts') {
       scheduleAnalyticsUpdate();
       fetchTimeline();
@@ -450,6 +498,7 @@
     }
 
     syncTimelinePolling();
+    syncFlowsPolling();
   }
 
   // =========================================================================
@@ -860,6 +909,7 @@
       el.uploadPcapBtn.textContent = state.pcapUploading ? 'Yükleniyor...' : 'PCAP Yükle';
     }
     syncTimelinePolling();
+    syncFlowsPolling();
   }
 
   function updateAIStatusBadge(configured) {
@@ -1119,8 +1169,19 @@
     renderAlertsList();
     updateStatsCards();
     renderTimelineData({ bucket_seconds: 1, points: [] });
+    state.flows = [];
+    state.flowsTotal = 0;
+    renderFlowsTable();
+    state.carvedFiles = [];
+    state.carvedSkipped = 0;
+    state.carvedTotalBytes = 0;
+    renderFilesTable();
     if (state.activeTab === 'charts') {
       fetchTimeline();
+    } else if (state.activeTab === 'flows') {
+      fetchFlows();
+    } else if (state.activeTab === 'files') {
+      fetchFiles();
     }
   }
 
@@ -1513,6 +1574,7 @@
         pkt.dns_query,
         pkt.sni,
         pkt.remote_hostname,
+        pkt.ja3,
       ].filter((v) => v !== null && v !== undefined && v !== '');
       if (pkt.src_ip && pkt.src_port !== null && pkt.src_port !== undefined) {
         parts.push(`${pkt.src_ip}:${pkt.src_port}`);
@@ -1700,7 +1762,7 @@
   // CANLI GÜVENLİK UYARILARI (ALERTS)
   // =========================================================================
   function createAlertCardElement(alertObj) {
-    const severity = ['critical', 'high', 'medium'].includes(alertObj.severity)
+    const severity = ['critical', 'high', 'medium', 'low'].includes(alertObj.severity)
       ? alertObj.severity
       : 'medium';
 
@@ -1708,6 +1770,7 @@
       critical: 'KRİTİK',
       high: 'YÜKSEK',
       medium: 'ORTA',
+      low: 'DÜŞÜK',
     };
 
     const metaChunks = [];
@@ -1790,6 +1853,411 @@
     }
 
     updateStatsCards();
+  }
+
+  // =========================================================================
+  // HARİCİ ÖZEL IDS KURALLARI (rules.yaml)
+  // =========================================================================
+  function renderRulesStatus(data) {
+    if (!data) return;
+    state.rulesStatus = data;
+    const rules = Array.isArray(data.rules) ? data.rules : [];
+    const activeCount = rules.filter((r) => r && r.enabled).length;
+    const errors = Array.isArray(data.errors) ? data.errors : [];
+
+    if (el.rulesSummaryText) {
+      el.rulesSummaryText.textContent = '';
+      const baseText = document.createTextNode(`Özel kurallar: ${activeCount} aktif · `);
+      const errSpan = document.createElement('span');
+      if (errors.length > 0) errSpan.className = 'has-err';
+      errSpan.textContent = `${errors.length} hata`;
+      el.rulesSummaryText.appendChild(baseText);
+      el.rulesSummaryText.appendChild(errSpan);
+    }
+
+    if (el.rulesErrorsDetails && el.rulesErrorsList) {
+      if (errors.length > 0) {
+        if (el.rulesErrorsSummary) {
+          el.rulesErrorsSummary.textContent = `${errors.length} kural doğrulama hatası (ayrıntılar için tıklayın)`;
+        }
+        el.rulesErrorsList.textContent = '';
+        for (const errMsg of errors) {
+          const li = document.createElement('li');
+          li.textContent = String(errMsg);
+          el.rulesErrorsList.appendChild(li);
+        }
+        el.rulesErrorsDetails.classList.remove('hidden');
+      } else {
+        el.rulesErrorsDetails.classList.add('hidden');
+        el.rulesErrorsDetails.open = false;
+        el.rulesErrorsList.textContent = '';
+      }
+    }
+  }
+
+  async function loadRulesStatus() {
+    try {
+      const res = await fetch('/api/rules');
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data && data.ok) {
+        renderRulesStatus(data);
+      }
+    } catch (_) {
+      // Sessiz geç
+    }
+  }
+
+  async function reloadCustomRules() {
+    if (el.reloadRulesBtn) el.reloadRulesBtn.disabled = true;
+    try {
+      const res = await fetch('/api/rules/reload', { method: 'POST' });
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok || !data.ok) {
+        showBanner(data.error || 'Kurallar yeniden yüklenemedi.', 'error');
+        return;
+      }
+      renderRulesStatus(data);
+      const rules = Array.isArray(data.rules) ? data.rules : [];
+      const activeCount = rules.filter((r) => r && r.enabled).length;
+      const errors = Array.isArray(data.errors) ? data.errors : [];
+      if (errors.length > 0) {
+        if (el.rulesErrorsDetails) el.rulesErrorsDetails.open = true;
+        showBanner(`Kurallar yüklendi (${activeCount} aktif), ancak ${errors.length} hata bulundu.`, 'warning');
+      } else {
+        showBanner(`Kurallar başarıyla yeniden yüklendi (${activeCount} aktif kural).`, 'success');
+      }
+    } catch (_) {
+      showBanner('Kurallar yeniden yüklenirken sunucuya ulaşılamadı.', 'error');
+    } finally {
+      if (el.reloadRulesBtn) el.reloadRulesBtn.disabled = false;
+    }
+  }
+
+  // =========================================================================
+  // BAĞLANTI ÖZETİ (ZEEK conn.log TARZI)
+  // =========================================================================
+  const CONN_STATE_TOOLTIPS = {
+    S0: 'SYN gönderildi, yanıt yok (bağlantı kurulamadı)',
+    REJ: "Bağlantı reddedildi (SYN'e RST ile yanıt verildi)",
+    S1: 'Bağlantı kuruldu, henüz kapanmadı',
+    SF: 'Normal bağlantı kurulumu ve çift yönlü kapanış (FIN)',
+    RSTO: 'Bağlantı başlatıcı tarafından sıfırlandı (RST)',
+    RSTR: 'Bağlantı hedef sunucu tarafından sıfırlandı (RST)',
+    OTH: 'Diğer / akış ortasından yakalandı',
+    '-': 'Bağlantısız protokol (TCP durum makinesi yok)',
+  };
+
+  let flowsRequestSeq = 0;
+  let flowsSearchTimer = null;
+
+  function updateFlowSortHeaders() {
+    if (!el.panelFlows) return;
+    const labels = {
+      start: 'Başlangıç',
+      duration: 'Süre',
+      bytes: 'Giden / Gelen',
+      packets: 'Paket',
+    };
+    el.panelFlows.querySelectorAll('[data-flow-sort]').forEach((btn) => {
+      const key = btn.dataset.flowSort;
+      const active = key === state.flowsSort;
+      btn.classList.toggle('is-sorted', active);
+      btn.textContent = active ? `${labels[key] || key} ↓` : (labels[key] || key);
+    });
+  }
+
+  function applyFlowFilterToPackets(flow) {
+    if (!flow) return;
+    const tokens = [];
+    if (flow.orig_h && flow.orig_h !== '-') tokens.push(`ip:${flow.orig_h}`);
+    if (flow.resp_h && flow.resp_h !== '-' && flow.resp_h !== flow.orig_h) {
+      tokens.push(`ip:${flow.resp_h}`);
+    }
+    if ((flow.proto === 'tcp' || flow.proto === 'udp') && flow.resp_p !== null && flow.resp_p !== undefined) {
+      tokens.push(`port:${flow.resp_p}`);
+    }
+    const queryStr = tokens.join(' ');
+
+    // Protokol filtresini TÜMÜ'ye çek
+    state.selectedProtocol = 'ALL';
+    if (el.protocolPills) {
+      el.protocolPills.querySelectorAll('.proto-pill').forEach((b) => {
+        const isAll = b.dataset.proto === 'ALL';
+        b.classList.toggle('active', isAll);
+        b.setAttribute('aria-pressed', String(isAll));
+      });
+    }
+
+    if (el.searchInput) {
+      el.searchInput.value = queryStr;
+    }
+    state.searchQuery = queryStr;
+    const parsed = parseFilterQuery(queryStr);
+    state.parsedFilter = queryStr ? parsed : null;
+    updateQueryErrorUI(parsed.errors);
+    renderPacketTable();
+    activateTab('traffic');
+  }
+
+  function renderFlowsTable() {
+    if (!el.flowsTableBody) return;
+    if (el.flowsCountBadge) {
+      el.flowsCountBadge.textContent = `${Number(state.flowsTotal || 0).toLocaleString('tr-TR')} akış`;
+    }
+    updateFlowSortHeaders();
+
+    el.flowsTableBody.textContent = '';
+    const rows = Array.isArray(state.flows) ? state.flows : [];
+    if (rows.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 9;
+      td.className = 'table-empty';
+      td.textContent = state.flowsQuery
+        ? 'Arama ölçütüne uyan bağlantı akışı bulunamadı.'
+        : 'Henüz bağlantı özeti yok. Canlı yakalama başlatın veya bir PCAP yükleyin.';
+      tr.appendChild(td);
+      el.flowsTableBody.appendChild(tr);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const flow of rows) {
+      const tr = document.createElement('tr');
+      tr.className = 'flow-row';
+      tr.tabIndex = 0;
+
+      const protoUpper = String(flow.proto || 'other').toUpperCase();
+      const serviceText = flow.service && flow.service !== '-' ? String(flow.service) : '';
+      const origText = formatEndpointText(flow.orig_h, flow.orig_p);
+      const respText = formatEndpointText(flow.resp_h, flow.resp_p);
+      const origBytes = Number(flow.orig_bytes || 0);
+      const respBytes = Number(flow.resp_bytes || 0);
+      const isHighOutbound = origBytes >= 1024 * 1024 && origBytes >= 10 * respBytes;
+      const connCode = String(flow.conn_state || '-');
+      const connTip = CONN_STATE_TOOLTIPS[connCode] || connCode;
+      const alertCnt = Number(flow.alerts || 0);
+
+      let connChipCls = 'chip chip-muted';
+      if (connCode === 'SF' || connCode === 'S1') connChipCls = 'chip chip-ok';
+      else if (connCode === 'REJ' || connCode === 'RSTO' || connCode === 'RSTR') connChipCls = 'chip chip-red';
+      else if (connCode === 'S0') connChipCls = 'chip chip-amber';
+
+      const durationStr = `${Number(flow.duration || 0).toFixed(2)}s`;
+      const highOutChip = isHighOutbound
+        ? ' <span class="chip chip-amber" title="Giden veri ≥ 1 MB ve gelen verinin en az 10 katı (olası veri sızıntısı)">Yüksek giden</span>'
+        : '';
+
+      tr.innerHTML = `
+        <td class="col-time">${escapeHtml(formatEpochHMS(flow.ts))}</td>
+        <td>
+          <span class="cell-stack">
+            <span class="${protoClass(protoUpper)}">${escapeHtml(protoUpper)}</span>
+            ${serviceText ? `<span class="chip">${escapeHtml(serviceText)}</span>` : ''}
+          </span>
+        </td>
+        <td title="${escapeHtml(origText)} → ${escapeHtml(respText)}">${escapeHtml(origText)} <span class="ep-sep">→</span> ${escapeHtml(respText)}</td>
+        <td class="col-info" title="${escapeHtml(flow.hostname || '-')}">${escapeHtml(flow.hostname || '-')}</td>
+        <td class="t-right">${escapeHtml(durationStr)}</td>
+        <td class="t-right">${escapeHtml(formatHumanBytes(origBytes))} <span class="ep-sep">/</span> ${escapeHtml(formatHumanBytes(respBytes))}${highOutChip}</td>
+        <td class="t-right">${escapeHtml(Number(flow.orig_pkts || 0).toLocaleString('tr-TR'))} <span class="ep-sep">/</span> ${escapeHtml(Number(flow.resp_pkts || 0).toLocaleString('tr-TR'))}</td>
+        <td><span class="${connChipCls}" title="${escapeHtml(connTip)}">${escapeHtml(connCode)}</span></td>
+        <td class="t-right">${alertCnt > 0 ? `<span class="chip chip-red">${escapeHtml(alertCnt)}</span>` : '<span class="col-no">0</span>'}</td>
+      `;
+
+      tr.addEventListener('click', () => applyFlowFilterToPackets(flow));
+      tr.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          applyFlowFilterToPackets(flow);
+        }
+      });
+
+      fragment.appendChild(tr);
+    }
+    el.flowsTableBody.appendChild(fragment);
+  }
+
+  async function fetchFlows() {
+    const seq = ++flowsRequestSeq;
+    try {
+      const params = new URLSearchParams({
+        sort: state.flowsSort || 'bytes',
+        limit: '200',
+        q: state.flowsQuery || '',
+      });
+      const res = await fetch(`/api/flows?${params.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (seq !== flowsRequestSeq || !data || !data.ok) return;
+      state.flows = Array.isArray(data.flows) ? data.flows : [];
+      state.flowsTotal = Number(data.total || 0);
+      renderFlowsTable();
+    } catch (_) {
+      // Sessiz geç
+    }
+  }
+
+  function syncFlowsPolling() {
+    const shouldPoll = state.activeTab === 'flows' && state.isSniffing;
+    if (shouldPoll && !state.flowsTimer) {
+      state.flowsTimer = setInterval(() => {
+        if (state.activeTab === 'flows' && state.isSniffing) {
+          fetchFlows();
+        } else {
+          syncFlowsPolling();
+        }
+      }, 3000);
+    } else if (!shouldPoll && state.flowsTimer) {
+      clearInterval(state.flowsTimer);
+      state.flowsTimer = null;
+    }
+  }
+
+  // =========================================================================
+  // ÇIKARILAN DOSYALAR (HTTP FILE CARVING + SHA-256)
+  // =========================================================================
+  const EXEC_MIMES = new Set([
+    'application/vnd.microsoft.portable-executable',
+    'application/x-elf',
+  ]);
+  const ARCHIVE_MIMES = new Set([
+    'application/zip',
+    'application/gzip',
+    'application/x-7z-compressed',
+    'application/vnd.rar',
+  ]);
+
+  let filesRequestSeq = 0;
+
+  function updateFilesBadge() {
+    if (!el.filesCountBadge) return;
+    const count = state.carvedFiles.length;
+    if (count > 0) {
+      el.filesCountBadge.textContent = String(count);
+      el.filesCountBadge.hidden = false;
+    } else {
+      el.filesCountBadge.textContent = '0';
+      el.filesCountBadge.hidden = true;
+    }
+  }
+
+  async function copyHashToClipboard(hashValue, buttonEl) {
+    if (!hashValue) return;
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Pano API kullanılamıyor');
+      }
+      await navigator.clipboard.writeText(hashValue);
+      if (buttonEl) {
+        const orig = buttonEl.textContent;
+        buttonEl.textContent = 'Kopyalandı';
+        setTimeout(() => {
+          buttonEl.textContent = orig;
+        }, 1500);
+      }
+    } catch (_) {
+      showBanner('SHA-256 özeti panoya kopyalanamadı. Tarayıcı pano iznini kontrol edin.', 'warning');
+    }
+  }
+
+  function renderFilesTable() {
+    updateFilesBadge();
+    if (el.filesSummaryMeta) {
+      const count = state.carvedFiles.length;
+      const totalStr = formatHumanBytes(state.carvedTotalBytes);
+      const skipPart = state.carvedSkipped > 0 ? ` · ${state.carvedSkipped} atlandı` : '';
+      el.filesSummaryMeta.textContent = `${count} dosya (${totalStr}${skipPart}) · oturum temizlendiğinde silinir`;
+    }
+    if (!el.filesTableBody) return;
+
+    el.filesTableBody.textContent = '';
+    if (state.carvedFiles.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'table-empty';
+      td.textContent = 'Henüz çıkarılan dosya yok — şifresiz HTTP üzerinden aktarılan dosyalar burada görünür.';
+      tr.appendChild(td);
+      el.filesTableBody.appendChild(tr);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const f of state.carvedFiles) {
+      const tr = document.createElement('tr');
+      const mime = String(f.mime || 'application/octet-stream');
+      const sha = String(f.sha256 || '');
+      const shortSha = sha.length > 12 ? `${sha.slice(0, 12)}…` : (sha || '-');
+      const srcEp = formatEndpointText(f.src_ip, f.src_port);
+      const dstEp = formatEndpointText(f.dst_ip, f.dst_port);
+
+      let warnChip = '';
+      if (EXEC_MIMES.has(mime)) {
+        warnChip = '<span class="chip chip-red">Çalıştırılabilir</span>';
+      } else if (ARCHIVE_MIMES.has(mime)) {
+        warnChip = '<span class="chip chip-amber">Arşiv</span>';
+      }
+      const truncChip = f.truncated ? '<span class="chip chip-amber">Kesildi</span>' : '';
+
+      const safeId = encodeURIComponent(String(f.id || ''));
+      const safeFilename = escapeHtml(f.filename || 'file');
+
+      tr.innerHTML = `
+        <td class="col-time">${escapeHtml(f.timestamp || '-')}</td>
+        <td>
+          <span class="cell-stack">
+            <span class="file-name" title="${safeFilename}${f.uri ? ` (${escapeHtml(f.uri)})` : ''}">${safeFilename}</span>
+            <span class="chip">${escapeHtml(mime)}</span>
+            ${warnChip}${truncChip}
+          </span>
+        </td>
+        <td title="${escapeHtml(srcEp)} → ${escapeHtml(dstEp)}">${escapeHtml(srcEp)} <span class="ep-sep">→</span> ${escapeHtml(dstEp)}</td>
+        <td class="t-right">${escapeHtml(formatHumanBytes(f.size))}</td>
+        <td title="${escapeHtml(sha)}">${escapeHtml(shortSha)}</td>
+        <td class="t-right">
+          <span class="file-actions">
+            <a class="btn btn-xs" href="/api/files/${safeId}/download" download="${safeFilename}">İndir</a>
+            <button type="button" class="btn btn-xs copy-hash-btn">Hash Kopyala</button>
+          </span>
+        </td>
+      `;
+
+      const copyBtn = tr.querySelector('.copy-hash-btn');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', () => copyHashToClipboard(sha, copyBtn));
+      }
+      fragment.appendChild(tr);
+    }
+    el.filesTableBody.appendChild(fragment);
+  }
+
+  async function fetchFiles() {
+    const seq = ++filesRequestSeq;
+    try {
+      const res = await fetch('/api/files');
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (seq !== filesRequestSeq || !data || !data.ok) return;
+      state.carvedFiles = Array.isArray(data.files) ? data.files : [];
+      state.carvedSkipped = Number(data.skipped || 0);
+      state.carvedTotalBytes = Number(data.total_bytes || 0);
+      renderFilesTable();
+    } catch (_) {
+      // Sessiz geç
+    }
+  }
+
+  function prependCarvedFile(fileMeta) {
+    if (!fileMeta || !fileMeta.id) return;
+    if (state.carvedFiles.some((f) => f.id === fileMeta.id)) return;
+    state.carvedFiles.unshift(fileMeta);
+    if (state.carvedFiles.length > 500) {
+      state.carvedFiles.pop();
+    }
+    state.carvedTotalBytes += Number(fileMeta.size || 0);
+    renderFilesTable();
   }
 
   // =========================================================================
@@ -1913,12 +2381,12 @@
 
     // IDS uyarıları (salt okunur)
     const alerts = Array.isArray(session.alerts) ? session.alerts : [];
-    const sevLabels = { critical: 'KRİTİK', high: 'YÜKSEK', medium: 'ORTA' };
+    const sevLabels = { critical: 'KRİTİK', high: 'YÜKSEK', medium: 'ORTA', low: 'DÜŞÜK' };
     const alertsHtml =
       alerts.length > 0
         ? alerts
             .map((a) => {
-              const sev = ['critical', 'high', 'medium'].includes(a.severity) ? a.severity : 'medium';
+              const sev = ['critical', 'high', 'medium', 'low'].includes(a.severity) ? a.severity : 'medium';
               return `
                 <div class="alert-card alert-${sev}">
                   <span class="sev-tag sev-${sev}">${sevLabels[sev]}</span>
@@ -2202,7 +2670,7 @@
       layers.forEach((layer, idx) => {
         const details = document.createElement('details');
         details.className = 'layer-block';
-        if (idx < 2) details.open = true;
+        if (idx < 2 || layer.name === 'TLS') details.open = true;
 
         const fields = Array.isArray(layer.fields) ? layer.fields : [];
         const summary = document.createElement('summary');
@@ -2220,14 +2688,54 @@
         const dl = document.createElement('dl');
         dl.className = 'layer-kv';
         fields.forEach((pair) => {
+          const key = String(pair && pair[0] !== undefined ? pair[0] : '-');
+          const val = String(pair && pair[1] !== undefined ? pair[1] : '-');
           const dt = document.createElement('dt');
-          dt.textContent = String(pair && pair[0] !== undefined ? pair[0] : '-');
+          dt.textContent = key;
           const dd = document.createElement('dd');
-          dd.textContent = String(pair && pair[1] !== undefined ? pair[1] : '-');
+
+          if (layer.name === 'TLS' && key === 'ja3' && data.ja3) {
+            const stack = document.createElement('span');
+            stack.className = 'cell-stack';
+            const hashSpan = document.createElement('span');
+            hashSpan.textContent = val;
+            stack.appendChild(hashSpan);
+
+            const status = data.ja3.status;
+            const chip = document.createElement('span');
+            if (status === 'blocklisted') {
+              chip.className = 'chip chip-red';
+              chip.textContent = 'Engelli listede';
+            } else if (status === 'rare') {
+              chip.className = 'chip chip-amber';
+              chip.textContent = 'Nadir';
+            } else {
+              chip.className = 'chip chip-muted';
+              chip.textContent = 'Yaygın';
+            }
+            stack.appendChild(chip);
+            dd.appendChild(stack);
+          } else if (layer.name === 'TLS' && key === 'ja3_string') {
+            const wrap = document.createElement('div');
+            wrap.className = 'ja3-mono-wrap';
+            wrap.textContent = val;
+            dd.appendChild(wrap);
+          } else {
+            dd.textContent = val;
+          }
           dl.appendChild(dt);
           dl.appendChild(dd);
         });
         details.appendChild(dl);
+
+        if (layer.name === 'TLS' && data.ja3) {
+          const note = document.createElement('div');
+          note.className = 'ja3-note';
+          note.textContent =
+            'Not: Modern Chrome tarayıcıları TLS uzantı sırasını rastgele değiştirdiği için JA3 parmak izi oturumlar arasında farklılık gösterebilir (JA4 uygulanmadı).';
+          details.appendChild(note);
+        }
+
         layersList.appendChild(details);
       });
     }
@@ -2896,6 +3404,10 @@
     if (isReload || state.activeTab === 'charts') {
       fetchTimeline();
     }
+    if (isReload || state.activeTab === 'flows') {
+      fetchFlows();
+    }
+    fetchFiles();
   }
 
   function connectWebSocket() {
@@ -2957,6 +3469,14 @@
           if (!state.isSniffing) break;
           if (msg.alert) {
             prependAlertToUI(msg.alert);
+          }
+          break;
+        }
+
+        case 'file': {
+          if (!state.isSniffing) break;
+          if (msg.file) {
+            prependCarvedFile(msg.file);
           }
           break;
         }
@@ -3122,6 +3642,43 @@
       }, QUERY_DEBOUNCE_MS);
     });
 
+    // Harici özel kuralları yeniden yükle
+    if (el.reloadRulesBtn) {
+      el.reloadRulesBtn.addEventListener('click', reloadCustomRules);
+    }
+
+    // Bağlantı Özeti arama, sıralama ve yenileme
+    if (el.flowsSearchInput) {
+      el.flowsSearchInput.addEventListener('input', (ev) => {
+        const val = ev.target.value;
+        if (flowsSearchTimer) clearTimeout(flowsSearchTimer);
+        flowsSearchTimer = setTimeout(() => {
+          flowsSearchTimer = null;
+          state.flowsQuery = val.trim();
+          fetchFlows();
+        }, 180);
+      });
+    }
+    if (el.refreshFlowsBtn) {
+      el.refreshFlowsBtn.addEventListener('click', fetchFlows);
+    }
+    if (el.panelFlows) {
+      el.panelFlows.addEventListener('click', (ev) => {
+        const sortBtn = ev.target.closest('[data-flow-sort]');
+        if (!sortBtn) return;
+        const nextSort = sortBtn.dataset.flowSort;
+        if (nextSort && nextSort !== state.flowsSort) {
+          state.flowsSort = nextSort;
+          fetchFlows();
+        }
+      });
+    }
+
+    // Çıkarılan Dosyalar yenileme
+    if (el.refreshFilesBtn) {
+      el.refreshFilesBtn.addEventListener('click', fetchFiles);
+    }
+
     // Oturum geçmişi kontrolleri
     if (el.saveHistoryBtn) {
       el.saveHistoryBtn.addEventListener('click', saveCurrentSessionHistory);
@@ -3235,6 +3792,7 @@
     bindEvents();
     loadInterfaces();
     loadAIProviders();
+    loadRulesStatus();
     connectWebSocket();
   }
 

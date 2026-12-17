@@ -31,12 +31,17 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import psutil
 
 from backend.anomaly_detector import AnomalyDetector
-from backend.parser import extract_sni, sanitize_hostname
+from backend.carver import HttpCarver
+from backend.flows import FlowTable
+from backend.ja3 import ja3_hash, ja3_string, parse_client_hello
+from backend.parser import _transport_payload_bytes, extract_sni, sanitize_hostname
+from backend.rule_loader import RuleEngine
 
 # Scapy importu: Npcap yoksa uyarı verebilir ama modül yüklemesini kırmamalı.
 try:
@@ -127,12 +132,18 @@ class PacketSniffer:
     MAX_HOSTNAMES = 2048
     # Zaman çizelgesi saniyelik kovalar (son 1 saat = 3600 sn)
     MAX_TIMELINE_BUCKETS = 3600
+    # Oturum başına JA3 parmak izi istatistik üst sınırları
+    MAX_TRACKED_JA3 = 4096
+    MAX_JA3_CLIENTS_PER_HASH = 64
+    JA3_BLOCKLIST_COOLDOWN_SECONDS = 60.0
 
     def __init__(
         self,
         max_packets: int = 500,
         max_alerts: int = 200,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        extracted_dir: Path | str | None = None,
+        rules_path: Path | str | None = None,
     ) -> None:
         # Bellek Yönetimi (Ring Buffer):
         # deque(maxlen=500) dolduğunda en eski paketi otomatik siler, böylece RAM sabit kalır.
@@ -148,6 +159,12 @@ class PacketSniffer:
         self._thread: threading.Thread | None = None
 
         self._detector = AnomalyDetector(cooldown_seconds=15.0)
+        self._rule_engine = RuleEngine(
+            rules_path=rules_path,
+            alert_builder=self._detector.build_alert,
+        )
+        self._carver = HttpCarver(output_dir=extracted_dir)
+        self._flows = FlowTable()
         self._on_event = on_event
 
         self._is_running: bool = False
@@ -160,6 +177,12 @@ class PacketSniffer:
         self._talker_counts: Counter[str] = Counter()
         self._alert_total: int = 0
 
+        # JA3 oturum sayaçları ve engelli liste bastırma tablosu (tümü sınırlı)
+        self._ja3_counts: Counter[str] = Counter()
+        self._ja3_clients: dict[str, set[str]] = {}
+        self._ja3_blocklist_cooldowns: dict[tuple[str, str], float] = {}
+        self._ja3_time_base: str | None = None
+
         # IP -> {"hostname": ..., "source": "sni"|"rdns"} sınırlı LRU haritası
         self._hostnames: OrderedDict[str, dict[str, str]] = OrderedDict()
         # int(epoch_saniye) -> [paket_sayısı, bayt_sayısı] zaman çizelgesi kovaları
@@ -171,6 +194,18 @@ class PacketSniffer:
         self._session_started_at: str | None = None
         # PCAP dosyası işlenirken canlı yakalama / ikinci yükleme başlatılmasın
         self._offline_busy: bool = False
+
+    @property
+    def carver(self) -> HttpCarver:
+        return self._carver
+
+    @property
+    def rule_engine(self) -> RuleEngine:
+        return self._rule_engine
+
+    @property
+    def flows(self) -> FlowTable:
+        return self._flows
 
     def set_event_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         """Sniffer thread'inden FastAPI/WebSocket katmanına olay iletecek geri çağrıyı atar."""
@@ -584,6 +619,10 @@ class PacketSniffer:
             self._talker_counts.clear()
             self._hostnames.clear()
             self._timeline_buckets.clear()
+            self._ja3_counts.clear()
+            self._ja3_clients.clear()
+            self._ja3_blocklist_cooldowns.clear()
+            self._ja3_time_base = None
             self._alert_total = 0
             self._session_started_at = None
             # PCAP oturumu temizlendiyse dosya adı etiketi de anlamını yitirir
@@ -591,6 +630,9 @@ class PacketSniffer:
                 self._source_kind = None
                 self._interface_label = None
         self._detector.reset()
+        self._rule_engine.reset()
+        self._carver.clear()
+        self._flows.clear()
 
     def _sniff_loop(self, iface: str, stop_event: threading.Event) -> None:
         """
@@ -642,7 +684,12 @@ class PacketSniffer:
         if active_stop.is_set():
             return
 
-        result = self._record_packet(raw_packet, cancel_check=active_stop.is_set)
+        carved_files: list[dict[str, Any]] = []
+        result = self._record_packet(
+            raw_packet,
+            cancel_check=active_stop.is_set,
+            out_carved=carved_files,
+        )
         if result is None:
             return
         parsed, triggered_alerts = result
@@ -654,20 +701,132 @@ class PacketSniffer:
         for alert in triggered_alerts:
             self._emit_event({"type": "alert", "alert": alert})
 
+        # Yeni çıkarılan HTTP dosyalarını anlık yayınla
+        for file_meta in carved_files:
+            self._emit_event({"type": "file", "file": file_meta})
+
+    @staticmethod
+    def _extract_raw_payload_and_transport(raw_packet: Any) -> tuple[bytes, str | None]:
+        """Özel kural motoru ve akış tablosu için ham taşıma yükü ile protokolü çıkarır."""
+        if not SCAPY_AVAILABLE or raw_packet is None:
+            return b"", None
+        try:
+            if TCP is not None and raw_packet.haslayer(TCP):
+                return _transport_payload_bytes(raw_packet, TCP), "tcp"
+            if UDP is not None and raw_packet.haslayer(UDP):
+                return _transport_payload_bytes(raw_packet, UDP), "udp"
+            if ICMP is not None and raw_packet.haslayer(ICMP):
+                raw_data = bytes(raw_packet[Raw].load) if (Raw is not None and raw_packet.haslayer(Raw)) else b""
+                return raw_data, "icmp"
+            if ARP is not None and raw_packet.haslayer(ARP):
+                return b"", "arp"
+            if Raw is not None and raw_packet.haslayer(Raw):
+                return bytes(raw_packet[Raw].load), None
+        except Exception:
+            return b"", None
+        return b"", None
+
+    def _track_ja3_and_check_blocklist(
+        self,
+        parsed: dict[str, Any],
+        capture_time: float | None,
+    ) -> dict[str, Any] | None:
+        """
+        JA3 oturum sayaçlarını günceller; parmak izi `ja3_blocklist` içindeyse
+        (hash, src_ip) bazlı bastırma ile yüksek önemde IDS uyarısı üretir.
+        """
+        ja3_md5 = parsed.get("ja3")
+        if not ja3_md5 or not isinstance(ja3_md5, str):
+            return None
+
+        src_ip = str(parsed.get("src_ip") or "-")
+        time_base = "wall" if capture_time is None else "capture"
+        now = time.monotonic() if capture_time is None else float(capture_time)
+        should_alert = False
+
+        with self._lock:
+            if self._ja3_time_base != time_base:
+                self._ja3_blocklist_cooldowns.clear()
+                self._ja3_time_base = time_base
+
+            self._ja3_counts[ja3_md5] += 1
+            clients = self._ja3_clients.get(ja3_md5)
+            if clients is None:
+                clients = set()
+                self._ja3_clients[ja3_md5] = clients
+            if src_ip and src_ip != "-" and len(clients) < self.MAX_JA3_CLIENTS_PER_HASH:
+                clients.add(src_ip)
+
+            if len(self._ja3_counts) > self.MAX_TRACKED_JA3:
+                keep = dict(self._ja3_counts.most_common(self.MAX_TRACKED_JA3 // 2))
+                self._ja3_counts = Counter(keep)
+                self._ja3_clients = {h: c for h, c in self._ja3_clients.items() if h in keep}
+
+            if self._rule_engine.is_ja3_blocklisted(ja3_md5):
+                cd_key = (ja3_md5, src_ip)
+                last_sent = self._ja3_blocklist_cooldowns.get(cd_key)
+                if last_sent is None or (now - last_sent) >= self.JA3_BLOCKLIST_COOLDOWN_SECONDS:
+                    self._ja3_blocklist_cooldowns[cd_key] = now
+                    if len(self._ja3_blocklist_cooldowns) > self.MAX_TRACKED_JA3:
+                        expired = [
+                            k
+                            for k, t_val in self._ja3_blocklist_cooldowns.items()
+                            if (now - t_val) > self.JA3_BLOCKLIST_COOLDOWN_SECONDS * 2
+                        ]
+                        for k in expired:
+                            self._ja3_blocklist_cooldowns.pop(k, None)
+                    should_alert = True
+
+        if not should_alert:
+            return None
+
+        sni_suffix = f" (SNI: {parsed['sni']})" if parsed.get("sni") else ""
+        return self._detector.build_alert(
+            rule_id="ja3_blocklist",
+            severity="high",
+            title="Yüksek Risk: Engelli Listede JA3 Parmak İzi",
+            description=(
+                f"{src_ip} -> {parsed.get('dst_ip', '-')}:{parsed.get('dst_port', '-')} "
+                f"TLS ClientHello paketinde engelli listedeki JA3 parmak izi tespit edildi: "
+                f"{ja3_md5}{sni_suffix}."
+            ),
+            packet=parsed,
+        )
+
+    def classify_ja3(self, ja3_md5: str | None) -> str | None:
+        """
+        Oturumdaki JA3 parmak izini sınıflandırır:
+            - `blocklisted`: rules.yaml `ja3_blocklist` içinde
+            - `rare`: yalnızca 1 istemci IP'den ve oturumda ≤ 2 kez görüldü
+            - `common`: diğer tüm durumlar
+        """
+        if not ja3_md5:
+            return None
+        if self._rule_engine.is_ja3_blocklisted(ja3_md5):
+            return "blocklisted"
+        with self._lock:
+            count = self._ja3_counts.get(ja3_md5, 0)
+            client_count = len(self._ja3_clients.get(ja3_md5, ()))
+        if client_count <= 1 and count <= 2:
+            return "rare"
+        return "common"
+
     def _record_packet(
         self,
         raw_packet: Any,
         capture_time: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        out_carved: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
         """
-        Canlı ve çevrimdışı (PCAP) trafiğin ORTAK işleme yolu: paketi ayrıştırır, halka
-        tamponlara ve oturum sayaçlarına yazar, ardından IDS motorundan geçirir.
-        Olay yayını (WebSocket) çağıran tarafa bırakılır.
+        Canlı ve çevrimdışı (PCAP) trafiğin ORTAK işleme yolu: paketi ayrıştırır,
+        IDS (yerleşik + harici rules.yaml + JA3 blocklist), akış tablosu, HTTP dosya
+        çıkarıcı ve halka tamponlara yazar. Olay yayını çağıran tarafa bırakılır.
 
         Args:
             capture_time: PCAP paketinin kendi yakalanma zamanı (epoch sn). Canlıda None.
             cancel_check: True dönerse (ör. Durdur'a basıldı) paket kaydedilmez.
+            out_carved: Verilirse yeni çıkarılan dosya meta verileri bu listeye eklenir.
 
         Returns:
             (ayrıştırılmış_paket, tetiklenen_uyarılar) veya paket işlenemediyse None.
@@ -676,14 +835,39 @@ class PacketSniffer:
         if parsed is None or (cancel_check is not None and cancel_check()):
             return None
 
-        # Kural tabanlı anomali tespit motorundan geçir (PCAP'te paket zamanıyla)
+        payload_bytes, transport_proto = self._extract_raw_payload_and_transport(raw_packet)
+
+        # 1) Yerleşik durumlu IDS kuralları (PCAP'te paket zamanıyla)
         triggered_alerts = self._detector.analyze(parsed, timestamp=capture_time)
+        # 2) Harici rules.yaml kuralları
+        triggered_alerts.extend(
+            self._rule_engine.evaluate(parsed, payload_bytes=payload_bytes, now=capture_time)
+        )
+        # 3) JA3 sayaç takibi ve engelli liste kontrolü
+        ja3_alert = self._track_ja3_and_check_blocklist(parsed, capture_time)
+        if ja3_alert is not None:
+            triggered_alerts.append(ja3_alert)
+
         if cancel_check is not None and cancel_check():
             return None
 
         if triggered_alerts:
             parsed["has_alert"] = True
             parsed["alert_ids"] = [a["id"] for a in triggered_alerts if a.get("id") is not None]
+
+        # 4) Zeek tarzı bağlantı akış tablosu (oturumun tamamı)
+        self._flows.update(
+            parsed,
+            capture_time=capture_time,
+            alert_count=len(triggered_alerts),
+            transport=transport_proto,
+        )
+
+        # 5) HTTP/1.x dosya çıkarıcı (tüm IPv4/IPv6 TCP paketleri; FIN/RST kapanışları dahil)
+        if transport_proto == "tcp":
+            carved = self._carver.feed(raw_packet, capture_time, packet_id=parsed["id"])
+            if carved and out_carved is not None:
+                out_carved.extend(carved)
 
         bucket_ts = (
             int(capture_time)
@@ -886,6 +1070,8 @@ class PacketSniffer:
             ttl: int | None = None
             sni: str | None = None
             remote_hostname: str | None = None
+            ja3_md5: str | None = None
+            ja3_str: str | None = None
 
             # --- Katman 2: ARP Paketi (IP <-> MAC eşleme protokolü) ---
             if pkt.haslayer(ARP):
@@ -977,10 +1163,19 @@ class PacketSniffer:
                                 tcp_payload = b""
                     if tcp_payload:
                         detected_sni = extract_sni(tcp_payload)
+                        hello = parse_client_hello(tcp_payload)
+                        if hello is not None:
+                            ja3_str = ja3_string(hello)
+                            ja3_md5 = ja3_hash(ja3_str)
+                            if not detected_sni:
+                                detected_sni = hello.get("sni")
                         if detected_sni:
                             sni = detected_sni
                             payload_preview = ""
                             info = f"TLS ClientHello · sni: {detected_sni}"
+                        elif ja3_md5:
+                            payload_preview = ""
+                            info = f"TLS ClientHello · ja3: {ja3_md5[:12]}"
 
                 # --- UDP (Bağlantısız Hızlı Taşıma Katmanı) ---
                 elif pkt.haslayer(UDP):
@@ -1034,6 +1229,8 @@ class PacketSniffer:
                 "ttl": ttl,
                 "sni": sni,
                 "remote_hostname": remote_hostname,
+                "ja3": ja3_md5,
+                "ja3_string": ja3_str,
                 "has_alert": False,
                 "alert_ids": [],
             }
@@ -1219,8 +1416,29 @@ class PacketSniffer:
             "source": source_kind,
         }
 
+    def get_files_summary(self) -> dict[str, Any]:
+        """Oturum boyunca çıkarılan HTTP dosyalarının listesini ve özetini döner."""
+        return self._carver.get_files_summary()
+
+    def get_carved_file(self, file_id: str) -> tuple[dict[str, Any], Path] | None:
+        """Çıkarılan dosyanın meta bilgisini ve disk yolunu bellek içi dizinden döner."""
+        return self._carver.get_file_record(file_id)
+
+    def get_flows(self, *, sort: str = "bytes", limit: int = 200, q: str = "") -> dict[str, Any]:
+        """Zeek `conn.log` tarzı bağlantı akış tablosunu sorgular."""
+        return self._flows.query(sort=sort, limit=limit, q=q)
+
+    def get_rules_status(self) -> dict[str, Any]:
+        """Harici `rules.yaml` kural özetini, JA3 engelli sayısını ve yükleme hatalarını döner."""
+        return self._rule_engine.get_status()
+
+    def reload_rules(self, path: Path | str | None = None) -> dict[str, Any]:
+        """Harici `rules.yaml` dosyasını thread-safe biçimde yeniden yükler."""
+        return self._rule_engine.reload(path)
+
     def get_report_data(self) -> dict[str, Any]:
-        """Oturum raporu için kaynak, sayaçlar, en çok konuşanlar ve TÜM uyarılar."""
+        """Oturum raporu için kaynak, sayaçlar, en çok konuşanlar, akışlar ve TÜM uyarılar."""
+        top_flows = self._flows.query(sort="bytes", limit=50)["flows"]
         with self._lock:
             return {
                 "source_kind": self._source_kind,
@@ -1232,6 +1450,7 @@ class PacketSniffer:
                 "top_talkers": self._talker_counts.most_common(10),
                 "alerts": list(self._alert_log),
                 "alert_total": self._alert_total,
+                "flows": top_flows,
             }
 
     def get_traffic_summary(self) -> dict[str, Any]:

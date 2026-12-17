@@ -37,22 +37,26 @@ SPOOF_MAC = "02:00:00:00:00:99"
 @pytest.fixture(autouse=True)
 def isolated_app_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """
-    Her test için izole geçici DB, devre dışı webhook bildiricisi ve temiz sniffer durumu sağlar.
-    Gerçek `data/history.db` asla kullanılmaz.
+    Her test için izole geçici DB, geçici dosya çıkarma dizini, devre dışı webhook
+    bildiricisi ve temiz sniffer durumu sağlar. Gerçek `data/` dizinine asla yazılmaz.
     """
     test_db = SessionHistoryDB(tmp_path / "test_history.db")
     stub_notifier = WebhookNotifier(webhook_url="")
+    orig_extracted_dir = main_mod.sniffer.carver.output_dir
 
     monkeypatch.setattr(main_mod, "history_db", test_db)
     monkeypatch.setattr(main_mod, "notifier", stub_notifier)
     monkeypatch.setattr(main_mod, "_last_ai_analysis", None)
+    main_mod.sniffer.carver.set_output_dir(tmp_path / "extracted")
     main_mod.sniffer.clear()
+    main_mod.sniffer.reload_rules()
     main_mod.threat_intel.clear_cache()
 
     try:
         yield test_db
     finally:
         main_mod.sniffer.clear()
+        main_mod.sniffer.carver.set_output_dir(orig_extracted_dir)
         test_db.close()
 
 

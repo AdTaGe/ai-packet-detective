@@ -1,0 +1,105 @@
+# =============================================================================
+# AI Paket Dedektifi — Harici Özel IDS Kuralları (rules.yaml)
+# =============================================================================
+# Bu dosya başlangıçta ve "Kuralları Yeniden Yükle" (POST /api/rules/reload)
+# çağrısında güvenli YAML ayrıştırıcısı (yaml.safe_load) ile okunur.
+#
+# Kural alanları (rules listesindeki her öğe):
+#   id               : Benzersiz kural kimliği ([A-Za-z0-9_-]{1,64}, zorunlu)
+#   name             : Uyarı başlığı / kural adı (zorunlu)
+#   severity         : Önem derecesi — low | medium | high | critical (zorunlu)
+#   enabled          : Kuralın aktif olup olmadığı — true | false (varsayılan: true)
+#   protocol         : any | tcp | udp | icmp | dns | http | https | arp (varsayılan: any)
+#   port             : Tek port (int) veya port listesi; kaynak VEYA hedef portla eşleşir
+#   src_port         : Tek port veya liste; yalnızca kaynak portla eşleşir
+#   dst_port         : Tek port veya liste; yalnızca hedef portla eşleşir
+#   ip               : IP veya CIDR (ör. 192.0.2.0/24); kaynak VEYA hedef IP ile eşleşir
+#   src_ip           : IP veya CIDR; yalnızca kaynak IP ile eşleşir
+#   dst_ip           : IP veya CIDR; yalnızca hedef IP ile eşleşir
+#   payload_contains : Taşıma yükünün ilk 4096 baytında büyük/küçük harf duyarsız alt metin
+#   payload_regex    : Taşıma yükünün ilk 4096 baytında (latin-1) Python düzenli ifadesi
+#   description      : İsteğe bağlı açıklama şablonu. Yalnızca şu yer tutucular değiştirilir:
+#                      {src_ip} {dst_ip} {src_port} {dst_port} {protocol}
+#   cooldown_seconds : Aynı (kural, src_ip, dst_ip) için bastırma süresi sn (varsayılan: 60)
+#
+# Not: Bir kuraldaki tüm koşullar VE (AND) mantığıyla birleştirilir; her kuralda
+# `protocol` dışında en az bir koşul (port, ip, payload_contains veya payload_regex) bulunmalıdır.
+#
+# ja3_blocklist:
+#   32 karakterlik onaltılık (MD5) JA3 parmak izi listesi. Eşleşen TLS ClientHello
+#   paketleri "ja3_blocklist" (severity: high) IDS uyarısı üretir.
+# =============================================================================
+
+rules:
+  - id: RISKY-PORT-21
+    name: "Orta Risk: FTP (Şifresiz Dosya Transferi)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 21
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} arasında riskli port 21 tespit edildi: FTP (Şifresiz Dosya Transferi). Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
+    cooldown_seconds: 15
+
+  - id: RISKY-PORT-23
+    name: "Orta Risk: Telnet (Şifresiz Uzak Erişim)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 23
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} arasında riskli port 23 tespit edildi: Telnet (Şifresiz Uzak Erişim). Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
+    cooldown_seconds: 15
+
+  - id: RISKY-PORT-1337
+    name: "Orta Risk: Yaygın Arka Kapı / Elite Portu (1337)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 1337
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} arasında riskli port 1337 tespit edildi: Yaygın Arka Kapı / Elite Portu (1337). Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
+    cooldown_seconds: 15
+
+  - id: RISKY-PORT-4444
+    name: "Orta Risk: Metasploit / Ters Kabuk (Reverse Shell) Portu (4444)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 4444
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} arasında riskli port 4444 tespit edildi: Metasploit / Ters Kabuk (Reverse Shell) Portu (4444). Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
+    cooldown_seconds: 15
+
+  - id: RISKY-PORT-6667
+    name: "Orta Risk: IRC / Botnet Komuta-Kontrol (C2) Portu (6667)"
+    severity: medium
+    enabled: true
+    protocol: tcp
+    port: 6667
+    description: "{src_ip}:{src_port} <-> {dst_ip}:{dst_port} arasında riskli port 6667 tespit edildi: IRC / Botnet Komuta-Kontrol (C2) Portu (6667). Bu bağlantının yetkili bir servis olup olmadığını doğrulayın."
+    cooldown_seconds: 15
+
+  # Örnek kural 1 (varsayılan olarak devre dışı): FTP düz metin kimlik doğrulama komutu
+  - id: EXAMPLE-FTP-CLEARTEXT-USER
+    name: "Yüksek Risk: Şifresiz FTP Kullanıcı Adı Gönderimi"
+    severity: high
+    enabled: false
+    protocol: tcp
+    port: 21
+    payload_contains: "USER "
+    description: "{src_ip} -> {dst_ip}:{dst_port} ({protocol}) oturumunda düz metin FTP 'USER ' komutu görüldü."
+    cooldown_seconds: 60
+
+  # Örnek kural 2 (varsayılan olarak devre dışı): Dokümantasyon alt ağına HTTP parola regex eşleşmesi
+  - id: EXAMPLE-HTTP-PASSWORD-REGEX
+    name: "Yüksek Risk: Özel Alt Ağda HTTP Parola Kalıbı"
+    severity: high
+    enabled: false
+    protocol: http
+    ip: 192.0.2.0/24
+    payload_regex: "(?i)pass(word)?="
+    description: "{src_ip} -> {dst_ip}:{dst_port} ({protocol}) trafiğinde parola parametresi eşleşti."
+    cooldown_seconds: 60
+
+# Engellenmiş JA3 parmak izleri (varsayılan olarak boştur; kendi listelerinizi ekleyin)
+# Örnek:
+# ja3_blocklist:
+#   - "0123456789abcdef0123456789abcdef"
+ja3_blocklist: []

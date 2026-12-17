@@ -267,6 +267,7 @@ def matches(packet_dict: dict[str, Any], flt: Filter) -> bool:
             packet_dict.get("dns_query"),
             packet_dict.get("sni"),
             packet_dict.get("remote_hostname"),
+            packet_dict.get("ja3"),
         ):
             if field_val is not None and field_val != "":
                 parts.append(str(field_val))

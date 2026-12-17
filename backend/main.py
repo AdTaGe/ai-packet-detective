@@ -40,6 +40,7 @@ STATIC_DIR = BASE_DIR / "static"
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
 from backend.ai_analyzer import AIAnalyzer  # noqa: E402
+from backend.carver import is_valid_file_id  # noqa: E402
 from backend.database import SessionHistoryDB  # noqa: E402
 from backend.filters import matches as packet_matches, parse_query  # noqa: E402
 from backend.notifier import WebhookNotifier  # noqa: E402
@@ -331,6 +332,7 @@ def _build_session_report() -> dict[str, Any]:
         "total_alerts": int(raw["alert_total"]),
         "protocol_breakdown": protocol_breakdown,
         "top_talkers": top_talkers,
+        "flows": raw.get("flows", []),
         "alerts": raw["alerts"],
         "latest_ai_analysis": latest_ai,
     }
@@ -408,6 +410,34 @@ def _render_report_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {rank} | {_md_cell(talker['ip'])} | {talker['packets']} |")
     else:
         lines.append("_Henüz IP trafiği yok._")
+
+    lines.extend(["", "## Bağlantı Özeti (En Yüksek 50 Akış)", ""])
+    report_flows = report.get("flows") or []
+    if report_flows:
+        lines.extend(
+            [
+                "| UID | Proto / Servis | Başlatıcı | Hedef | Alan Adı | Süre (sn) | Giden B | Gelen B | Durum | Uyarı |",
+                "| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: |",
+            ]
+        )
+        for fl in report_flows[:50]:
+            proto_svc = f"{fl.get('proto', '-')}/{fl.get('service', '-')}"
+            orig = f"{fl.get('orig_h', '-')}:{fl['orig_p']}" if fl.get("orig_p") is not None else str(fl.get("orig_h", "-"))
+            resp = f"{fl.get('resp_h', '-')}:{fl['resp_p']}" if fl.get("resp_p") is not None else str(fl.get("resp_h", "-"))
+            lines.append(
+                f"| {_md_cell(fl.get('uid'))} "
+                f"| {_md_cell(proto_svc)} "
+                f"| {_md_cell(orig)} "
+                f"| {_md_cell(resp)} "
+                f"| {_md_cell(fl.get('hostname') or '-')} "
+                f"| {fl.get('duration', 0):.2f} "
+                f"| {int(fl.get('orig_bytes', 0))} "
+                f"| {int(fl.get('resp_bytes', 0))} "
+                f"| {_md_cell(fl.get('conn_state'))} "
+                f"| {int(fl.get('alerts', 0))} |"
+            )
+    else:
+        lines.append("_Henüz bağlantı akışı yok._")
 
     lines.extend(["", "## IDS Güvenlik Uyarıları", ""])
     if report["alerts"]:
@@ -632,12 +662,20 @@ async def inspect_packet(packet_id: int) -> JSONResponse:
             "available": flow is not None,
             "protocol": flow[0] if flow is not None else None,
         }
+        ja3_info = None
+        if parsed.get("ja3"):
+            ja3_info = {
+                "hash": parsed["ja3"],
+                "string": parsed.get("ja3_string") or "",
+                "status": sniffer.classify_ja3(parsed["ja3"]),
+            }
         return {
             "ok": True,
             "packet": parsed,
             "layers": layers,
             "hex": hex_info,
             "stream": stream_info,
+            "ja3": ja3_info,
         }
 
     payload = await asyncio.to_thread(_build_inspection)
@@ -667,6 +705,76 @@ async def follow_packet_stream(packet_id: int) -> JSONResponse:
         )
 
     return JSONResponse(status_code=200, content={"ok": True, **stream_data})
+
+
+@app.get("/api/files")
+async def list_carved_files() -> dict[str, Any]:
+    """Oturum boyunca HTTP/1.x trafiğinden çıkarılan dosyaları en yeniden eskiye listeler."""
+    return {"ok": True, **sniffer.get_files_summary()}
+
+
+@app.get("/api/files/{file_id}/download")
+async def download_carved_file(file_id: str) -> Response:
+    """
+    Çıkarılan dosyayı yalnızca bellek içi dizinden doğrulayarak güvenli indirme
+    başlıklarıyla sunar (tarayıcıda asla satır içi çalıştırılmaz).
+    """
+    if not is_valid_file_id(file_id):
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Dosya bulunamadı."},
+        )
+
+    found = sniffer.get_carved_file(file_id)
+    if found is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Dosya bulunamadı."},
+        )
+
+    meta, file_path = found
+    if not file_path.is_file():
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Dosya diskte bulunamadı."},
+        )
+
+    safe_name = str(meta.get("filename") or "file").replace('"', "").replace("\r", "").replace("\n", "")
+    return FileResponse(
+        path=file_path,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+        },
+    )
+
+
+@app.get("/api/flows")
+async def list_flows(
+    sort: Literal["bytes", "packets", "duration", "start"] = Query(
+        default="bytes",
+        description="Sıralama ölçütü: bytes | packets | duration | start",
+    ),
+    limit: int = Query(default=200, ge=1, le=1000, description="En fazla akış sayısı (1-1000)"),
+    q: str = Query(default="", description="IP, port, protokol, servis veya alan adı alt metni"),
+) -> dict[str, Any]:
+    """Zeek conn.log tarzı bağlantı özeti tablosunu döner."""
+    return {"ok": True, **sniffer.get_flows(sort=sort, limit=limit, q=q)}
+
+
+@app.get("/api/rules")
+async def get_custom_rules() -> dict[str, Any]:
+    """Harici `rules.yaml` özel kurallarının özetini, JA3 engelli sayısını ve hataları döner."""
+    return {"ok": True, **sniffer.get_rules_status()}
+
+
+@app.post("/api/rules/reload")
+async def reload_custom_rules() -> dict[str, Any]:
+    """Harici `rules.yaml` dosyasını sıcak olarak (thread-safe) yeniden yükler."""
+    status = await asyncio.to_thread(sniffer.reload_rules)
+    return {"ok": True, **status}
 
 
 @app.post("/api/history/save")

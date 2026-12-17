@@ -529,18 +529,27 @@ def dissect_layers(pkt: Any) -> list[dict[str, Any]]:
     except Exception:
         pass
 
-    # 9) TLS (yalnızca extract_sni geçerli bir SNI bulduysa)
+    # 9) TLS (SNI ve tam ClientHello varsa JA3 parmak izi)
     try:
         if tcp_payload:
+            from backend.ja3 import ja3_hash, ja3_string, parse_client_hello
+
             sni_host = extract_sni(tcp_payload)
-            if sni_host:
+            hello = parse_client_hello(tcp_payload)
+            if hello is not None and not sni_host:
+                sni_host = hello.get("sni")
+            if sni_host or hello is not None:
+                tls_fields: list[list[str]] = [["handshake", "ClientHello"]]
+                if sni_host:
+                    tls_fields.append(["sni", sni_host])
+                if hello is not None:
+                    j_str = ja3_string(hello)
+                    tls_fields.append(["ja3", ja3_hash(j_str)])
+                    tls_fields.append(["ja3_string", j_str])
                 layers.append(
                     {
                         "name": "TLS",
-                        "fields": [
-                            ["handshake", "ClientHello"],
-                            ["sni", sni_host],
-                        ],
+                        "fields": tls_fields,
                     }
                 )
     except Exception:
